@@ -1,214 +1,194 @@
-import unittest
-from unittest.mock import MagicMock, patch
+"""Reasoning effort, and the parameters some models reject."""
 
+import logging
+
+import pytest
+from test_openai import HI, TOOLS, FakeAPI, completion
+from test_openai_responses import response, text
+
+from llm_interface import errors
 from llm_interface.llm_config import supports_structured_output
 from llm_interface.openai import OpenAIWrapper
+from llm_interface.openai_responses import OpenAIResponsesWrapper
+
+NO_EFFORT = (
+    400,
+    {
+        "message": "Function tools with reasoning_effort are not supported for "
+        "gpt-5.6-luna in /v1/chat/completions. To use function tools, use "
+        "/v1/responses or set reasoning_effort to 'none'.",
+        "param": "reasoning_effort",
+    },
+)
+NO_TEMPERATURE = (
+    400,
+    {
+        "message": "Unsupported value: 'temperature' does not support 0.0 with this "
+        "model. Only the default (1) value is supported.",
+        "param": "temperature",
+    },
+)
 
 
-def fake_response(reasoning_tokens=7, cached_tokens=3):
-    response = MagicMock()
-    response.choices = [MagicMock()]
-    response.choices[0].message.content = "hello"
-    response.choices[0].message.tool_calls = None
-    response.choices[0].finish_reason = "stop"
-    response.usage.prompt_tokens = 10
-    response.usage.completion_tokens = 20
-    response.usage.total_tokens = 30
-    response.usage.prompt_tokens_details.cached_tokens = cached_tokens
-    response.usage.completion_tokens_details.reasoning_tokens = reasoning_tokens
-    return response
+def wrapper_for(api, effort=None):
+    return api.install(OpenAIWrapper(api_key="k", reasoning_effort=effort))
 
 
-class TestReasoningEffort(unittest.TestCase):
-    def setUp(self):
-        with patch("llm_interface.openai.OpenAI"):
-            self.wrapper = OpenAIWrapper(api_key="k", reasoning_effort="none")
-        self.wrapper.client = MagicMock()
-        self.wrapper.client.chat.completions.create.return_value = fake_response()
+def sent(api):
+    return [(r.get("reasoning_effort"), r.get("temperature")) for r in api.requests]
 
-    def test_effort_is_forwarded_and_reasoning_tokens_reported(self):
-        response = self.wrapper.chat(
-            [{"role": "user", "content": "hi"}], model="gpt-5.6-luna"
+
+def test_effort_is_forwarded():
+    api = FakeAPI(completion(), completion())
+    wrapper_for(api, "none").chat(HI)
+    wrapper_for(api).chat(HI)
+    assert sent(api) == [("none", None), (None, None)]
+
+
+def test_effort_with_tools_retries_with_none_and_remembers():
+    api = FakeAPI(NO_EFFORT, *[completion() for _ in range(4)])
+    wrapper = wrapper_for(api, "low")
+    wrapper.chat(HI, tools=TOOLS, model="a")
+    wrapper.chat(HI, tools=TOOLS, model="a")
+    wrapper.chat(HI, model="a")  # without tools the effort stays
+    wrapper.chat(HI, tools=TOOLS, model="b")  # remembered per model
+    assert [effort for effort, _ in sent(api)] == ["low", "none", "none", "low", "low"]
+
+
+def test_rejected_temperature_is_dropped_warned_once_and_remembered(caplog):
+    api = FakeAPI(NO_TEMPERATURE, *[completion() for _ in range(3)], NO_TEMPERATURE)
+    wrapper = wrapper_for(api)
+    options = {"temperature": 0.0}
+    with caplog.at_level(logging.WARNING):
+        assert wrapper.chat(HI, model="a", options=options)["done"]
+        wrapper.chat(HI, model="a", options=options)
+        wrapper.chat(HI, model="b", options=options)
+    assert [t for _, t in sent(api)] == [0.0, None, None, 0.0]
+    assert options == {"temperature": 0.0}
+    assert caplog.text.count("temperature; leaving it out") == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"param": "temperature", "code": "decimal_above_max_value"},
+        {"param": "response_format", "message": "bad schema key 'temperature'"},
+    ],
+)
+def test_unrelated_temperature_rejections_are_not_retried(error):
+    api = FakeAPI((400, {"message": "temperature", **error}))
+    response = wrapper_for(api).chat(HI, options={"temperature": 3.0})
+    assert response["error_type"] == errors.REQUEST
+    assert len(api.requests) == 1
+
+
+def test_temperature_is_remembered_per_effort():
+    api = FakeAPI(NO_TEMPERATURE, completion(), completion())
+    wrapper = wrapper_for(api, "low")
+    wrapper.chat(HI, model="a", options={"temperature": 0.0})
+    wrapper.reasoning_effort = "none"
+    wrapper.chat(HI, model="a", options={"temperature": 0.0})
+    assert sent(api)[-1] == ("none", 0.0)
+
+
+def test_switching_effort_restores_the_temperature():
+    api = FakeAPI(NO_TEMPERATURE, NO_EFFORT, completion(), completion(), completion())
+    wrapper = wrapper_for(api)
+    for _ in range(2):
+        assert wrapper.chat(HI, tools=TOOLS, options={"temperature": 0.2})["done"]
+    wrapper.chat(HI, options={"temperature": 0.2})
+    assert sent(api) == [
+        (None, 0.2),
+        (None, None),
+        ("none", 0.2),
+        ("none", 0.2),
+        (None, 0.2),
+    ]
+
+
+def test_temperature_dropped_for_another_effort_is_sent_with_none():
+    api = FakeAPI(NO_TEMPERATURE, completion(), NO_EFFORT, completion())
+    wrapper = wrapper_for(api)
+    wrapper.chat(HI, options={"temperature": 0.2})
+    wrapper.chat(HI, tools=TOOLS, options={"temperature": 0.2})
+    assert sent(api)[2:] == [(None, None), ("none", 0.2)]
+
+
+def test_temperature_rejected_with_none_too():
+    api = FakeAPI(NO_EFFORT, NO_TEMPERATURE, completion(), completion())
+    wrapper = wrapper_for(api, "low")
+    for _ in range(2):
+        response = wrapper.chat(
+            HI, tools=TOOLS, model="a", options={"temperature": 0.0}
         )
-        kwargs = self.wrapper.client.chat.completions.create.call_args.kwargs
-        self.assertEqual(kwargs["reasoning_effort"], "none")
-        self.assertEqual(response["usage"]["reasoning_tokens"], 7)
-        self.assertEqual(response["usage"]["cached_tokens"], 3)
-
-    def test_no_effort_by_default(self):
-        with patch("llm_interface.openai.OpenAI"):
-            wrapper = OpenAIWrapper(api_key="k")
-        wrapper.client = MagicMock()
-        wrapper.client.chat.completions.create.return_value = fake_response()
-        wrapper.chat([{"role": "user", "content": "hi"}], model="gpt-5")
-        kwargs = wrapper.client.chat.completions.create.call_args.kwargs
-        self.assertNotIn("reasoning_effort", kwargs)
+        assert response["done"]
+    assert sent(api)[2:] == [("none", None), ("none", None)]
 
 
-class TestEffortRejectedWithTools(unittest.TestCase):
-    def test_retries_with_none_and_remembers(self):
-        import httpx
-        from openai import BadRequestError
-
-        with patch("llm_interface.openai.OpenAI"):
-            wrapper = OpenAIWrapper(api_key="k", reasoning_effort="low")
-        wrapper.client = MagicMock()
-        rejection = BadRequestError(
-            "Function tools with reasoning_effort are not supported for gpt-5.6-luna "
-            "in /v1/chat/completions. To use function tools, use /v1/responses or "
-            "set reasoning_effort to 'none'.",
-            response=httpx.Response(400, request=httpx.Request("POST", "https://x")),
-            body=None,
-        )
-        wrapper.client.chat.completions.create.side_effect = [
-            rejection,
-            fake_response(),
-        ]
-        tools = [{"type": "function", "function": {"name": "ping", "parameters": {}}}]
-
-        wrapper.chat(
-            [{"role": "user", "content": "hi"}], tools=tools, model="gpt-5.6-luna"
-        )
-
-        calls = wrapper.client.chat.completions.create.call_args_list
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0].kwargs["reasoning_effort"], "low")
-        self.assertEqual(calls[1].kwargs["reasoning_effort"], "none")
-
-        # the next tool request sends "none" up front
-        wrapper.client.chat.completions.create.side_effect = [fake_response()]
-        wrapper.chat(
-            [{"role": "user", "content": "hi"}], tools=tools, model="gpt-5.6-luna"
-        )
-        self.assertEqual(
-            wrapper.client.chat.completions.create.call_args.kwargs["reasoning_effort"],
-            "none",
-        )
-
-        # requests without tools keep the configured effort
-        wrapper.client.chat.completions.create.side_effect = [fake_response()]
-        wrapper.chat([{"role": "user", "content": "hi"}], model="gpt-5.6-luna")
-        self.assertEqual(
-            wrapper.client.chat.completions.create.call_args.kwargs["reasoning_effort"],
-            "low",
-        )
-
-        # the rejection is remembered per model: another model still gets the effort
-        wrapper.client.chat.completions.create.side_effect = [fake_response()]
-        wrapper.chat([{"role": "user", "content": "hi"}], tools=tools, model="gpt-5")
-        self.assertEqual(
-            wrapper.client.chat.completions.create.call_args.kwargs["reasoning_effort"],
-            "low",
-        )
-
-    def test_a_rejection_with_none_already_set_propagates(self):
-        import httpx
-        from openai import BadRequestError
-
-        with patch("llm_interface.openai.OpenAI"):
-            wrapper = OpenAIWrapper(api_key="k", reasoning_effort="none")
-        wrapper.client = MagicMock()
-        wrapper.client.chat.completions.create.side_effect = BadRequestError(
-            "reasoning_effort not supported",
-            response=httpx.Response(400, request=httpx.Request("POST", "https://x")),
-            body=None,
-        )
-        tools = [{"type": "function", "function": {"name": "ping", "parameters": {}}}]
-        with self.assertRaises(BadRequestError):
-            wrapper.chat(
-                [{"role": "user", "content": "hi"}], tools=tools, model="gpt-5.6-luna"
-            )
+def test_an_unhandled_rejection_of_the_retry_reports_the_first_error():
+    no_none = (400, {"message": "'none' is unsupported", "param": "reasoning_effort"})
+    api = FakeAPI(NO_EFFORT, no_none, completion())
+    wrapper = wrapper_for(api, "low")
+    response = wrapper.chat(HI, tools=TOOLS)
+    assert "use /v1/responses" in response["error"]
+    wrapper.chat(HI, tools=TOOLS)
+    assert sent(api)[-1] == ("low", None)
 
 
-class TestStructuredOutputWithNonStrictTools(unittest.TestCase):
-    def setUp(self):
-        with patch("llm_interface.openai.OpenAI"):
-            self.wrapper = OpenAIWrapper(api_key="k")
-        self.wrapper.client = MagicMock()
-
-    def test_non_strict_tools_use_create_with_a_strict_json_schema(self):
-        from pydantic import BaseModel
-
-        class Answer(BaseModel):
-            file: str = ""
-            relevant: bool
-
-        response = fake_response()
-        response.choices[0].message.content = '{"file": "", "relevant": true}'
-        response.choices[0].message.refusal = None
-        self.wrapper.client.chat.completions.create.return_value = response
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "read_file",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            }
-        ]
-
-        result = self.wrapper.chat(
-            [{"role": "user", "content": "hi"}],
-            tools=tools,
-            model="gpt-5.6-luna",
-            response_schema=Answer,
-        )
-
-        self.wrapper.client.chat.completions.parse.assert_not_called()
-        kwargs = self.wrapper.client.chat.completions.create.call_args.kwargs
-        self.assertEqual(kwargs["response_format"]["type"], "json_schema")
-        self.assertTrue(kwargs["response_format"]["json_schema"]["strict"])
-        schema = kwargs["response_format"]["json_schema"]["schema"]
-        self.assertFalse(schema["additionalProperties"])
-        self.assertEqual(sorted(schema["required"]), ["file", "relevant"])
-        self.assertEqual(kwargs["tools"], tools)
-        self.assertEqual(result["message"]["content"], '{"file": "", "relevant": true}')
-
-    def test_strict_tools_keep_using_parse(self):
-        from pydantic import BaseModel
-
-        class Answer(BaseModel):
-            relevant: bool
-
-        parsed = MagicMock()
-        parsed.choices = [MagicMock()]
-        parsed.choices[0].message.parsed = Answer(relevant=True)
-        parsed.choices[0].message.tool_calls = None
-        parsed.choices[0].message.__contains__ = lambda self, key: False
-        parsed.choices[0].finish_reason = "stop"
-        parsed.usage = fake_response().usage
-        self.wrapper.client.chat.completions.parse.return_value = parsed
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "ping",
-                    "strict": True,
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            }
-        ]
-
-        result = self.wrapper.chat(
-            [{"role": "user", "content": "hi"}],
-            tools=tools,
-            model="gpt-5.6-luna",
-            response_schema=Answer,
-        )
-
-        self.wrapper.client.chat.completions.create.assert_not_called()
-        self.assertEqual(result["message"]["content"], Answer(relevant=True))
+def test_rejected_temperature_is_remembered_per_model_and_effort_in_responses():
+    api = FakeAPI(NO_TEMPERATURE, response([text("x")]), response([text("x")]))
+    wrapper = api.install(OpenAIResponsesWrapper(api_key="k", reasoning_effort="low"))
+    wrapper.chat(HI, model="a", options={"temperature": 0.3})
+    wrapper.reasoning_effort = "none"
+    wrapper.chat(HI, model="a", options={"temperature": 0.3})
+    assert [r.get("temperature") for r in api.requests] == [0.3, None, 0.3]
 
 
-class TestStructuredOutputVersions(unittest.TestCase):
-    def test_dotted_and_named_gpt5_models(self):
-        for name in ("gpt-5", "gpt-5-mini", "gpt-5.6-luna", "gpt-5.4-nano", "gpt-6"):
-            self.assertTrue(supports_structured_output(name), name)
+def test_nothing_is_remembered_when_the_retry_fails():
+    api = FakeAPI(NO_TEMPERATURE, (500, {"message": "boom"}), completion())
+    wrapper = wrapper_for(api)
+    response = wrapper.chat(HI, options={"temperature": 0.0})
+    assert response["error_type"] == errors.SERVER
+    wrapper.chat(HI, options={"temperature": 0.0})
+    assert sent(api)[-1] == (None, 0.0)
 
-    def test_older_models_keep_their_rules(self):
-        self.assertTrue(supports_structured_output("gpt-4o"))
-        self.assertFalse(supports_structured_output("gpt-3.5-turbo"))
+
+@pytest.mark.parametrize(
+    "rejection, effort", [(NO_EFFORT, "none"), ((400, {"message": "other"}), "low")]
+)
+def test_other_rejections_are_not_retried(rejection, effort):
+    api = FakeAPI(rejection)
+    response = wrapper_for(api, effort).chat(
+        HI, tools=TOOLS, options={"temperature": 0.0}
+    )
+    assert response["error_type"] == errors.REQUEST
+    assert len(api.requests) == 1
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_supports_structured_output():
+    for name in ("gpt-5", "gpt-5.6-luna", "gpt-6", "gpt-4o"):
+        assert supports_structured_output(name), name
+    assert not supports_structured_output("gpt-3.5-turbo")
+
+
+def test_a_temperature_complaint_naming_the_effort_keeps_the_effort():
+    message = "'temperature' is not supported with this reasoning_effort."
+    api = FakeAPI((400, {"message": message}), completion())
+    wrapper_for(api, "low").chat(HI, tools=TOOLS, options={"temperature": 0.2})
+    assert sent(api)[-1] == ("low", None)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": "Invalid reasoning_effort value."},
+        {"message": "temperature", "code": "decimal_below_min_value"},
+    ],
+)
+def test_bad_values_are_not_retried(error):
+    api = FakeAPI((400, error))
+    response = wrapper_for(api, "low").chat(
+        HI, tools=TOOLS, options={"temperature": -1.0}
+    )
+    assert response["error_type"] == errors.REQUEST
+    assert len(api.requests) == 1

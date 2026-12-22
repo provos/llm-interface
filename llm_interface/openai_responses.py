@@ -21,26 +21,56 @@ model produced in a tool-calling turn (reasoning, function calls) are replayed
 verbatim on the next round so the model keeps its reasoning across tool calls.
 """
 
-import json
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Hashable, List, Optional, Set, Tuple
 
 from ollama import ListResponse
-from openai import (
-    APIConnectionError,
-    APITimeoutError,
-    OpenAI,
-    RateLimitError,
-    pydantic_function_tool,
-)
+from openai import OpenAI
 
 from . import errors
-from .openai import convert_openai_models_to_ollama_response
-from .utils import encode_image_to_base64
+from .errors import error_response
+from .openai import (
+    DROP_TEMPERATURE,
+    Fallback,
+    REQUEST_FAILURES,
+    answer_response,
+    api_error_response,
+    bad_body_response,
+    content_filter_response,
+    convert_openai_models_to_ollama_response,
+    create_with_fallbacks,
+    length_response,
+    schema_name,
+    usage_counts,
+)
+from .schema import response_json_schema
+from .utils import (
+    OPENAI_RESPONSES,
+    PROVIDER_ITEMS,
+    clean_api_key,
+    get_provider_items,
+    image_data_url,
+    mentions_json,
+    redact_failure,
+    tag_provider_items,
+    translate_tool_call,
+)
 
-# Key on an assistant message under which LLMInterface keeps the raw output items
-# of a tool-calling turn so this wrapper can replay them.
-PROVIDER_ITEMS = "provider_items"
+# models without reasoning (e.g. gpt-4.1) refuse to be asked for it
+DROP_INCLUDE = Fallback(
+    warning="has no encrypted reasoning; no longer asking for it",
+    rejected=lambda e, params: "include" in params
+    and "encrypted content is not supported" in str(e).lower(),
+    apply=lambda params: {k: v for k, v in params.items() if k != "include"},
+    key=lambda params: params["model"],
+)
+
+# `response.error.code` of a failed response; anything else is a bad request
+_FAILED_CODES = {
+    "server_error": errors.SERVER,
+    "vector_store_timeout": errors.SERVER,
+    "rate_limit_exceeded": errors.RATE_LIMIT,
+}
 
 
 def translate_tools_for_responses(
@@ -88,21 +118,17 @@ def translate_messages_for_responses(
                 content: List[Dict[str, Any]] = [
                     {"type": "input_text", "text": msg.get("content", "")}
                 ]
-                for image in msg["images"]:
-                    image_type = image.split(".")[-1].lower()
-                    content.append(
-                        {
-                            "type": "input_image",
-                            "image_url": f"data:image/{image_type};base64,"
-                            + encode_image_to_base64(image),
-                        }
-                    )
+                content.extend(
+                    {"type": "input_image", "image_url": image_data_url(path)}
+                    for path in msg["images"]
+                )
                 items.append({"role": "user", "content": content})
             else:
                 items.append({"role": "user", "content": msg.get("content", "")})
         elif role == "assistant" and msg.get("tool_calls"):
-            if msg.get(PROVIDER_ITEMS):
-                items.extend(msg[PROVIDER_ITEMS])
+            replay = get_provider_items(msg, OPENAI_RESPONSES)
+            if replay:
+                items.extend(replay)
                 continue
             if msg.get("content"):
                 items.append({"role": "assistant", "content": msg["content"]})
@@ -113,16 +139,11 @@ def translate_messages_for_responses(
                         "An assistant tool call must carry the id its result "
                         f"answers; got {tool_call!r}"
                     )
-                function = tool_call.get("function", tool_call)
-                arguments = function.get("arguments", {})
-                if not isinstance(arguments, str):
-                    arguments = json.dumps(arguments)
                 items.append(
                     {
                         "type": "function_call",
                         "call_id": call_id,
-                        "name": function["name"],
-                        "arguments": arguments,
+                        **translate_tool_call(tool_call)["function"],
                     }
                 )
         elif role == "tool":
@@ -147,25 +168,9 @@ def translate_messages_for_responses(
     return instructions, items
 
 
-def _json_schema_text_format(schema: Any) -> Dict[str, Any]:
-    strict_schema = pydantic_function_tool(schema)["function"]["parameters"]
-    return {
-        "format": {
-            "type": "json_schema",
-            "name": schema.__name__,
-            "schema": strict_schema,
-            "strict": True,
-        }
-    }
-
-
 class OpenAIResponsesWrapper:
     """Client for the OpenAI Responses API with the same ``chat()`` contract as
     the other wrappers."""
-
-    # LLMInterface keeps the raw output items of tool-calling turns on the
-    # transcript for clients that declare this
-    keeps_provider_items = True
 
     def __init__(
         self,
@@ -183,9 +188,13 @@ class OpenAIResponsesWrapper:
                 request ("none", "low", "medium", "high", ...). None leaves the
                 model default.
         """
-        self.client = OpenAI(api_key=api_key, timeout=timeout)
+        api_key = clean_api_key(api_key, "OpenAI")
+        # LLMInterface does the retrying
+        self.client = OpenAI(api_key=api_key, timeout=timeout, max_retries=0)
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
+        # parameters models rejected, see create_with_fallbacks
+        self._rejected: Set[Hashable] = set()
 
     def list(self) -> ListResponse:
         return convert_openai_models_to_ollama_response(self.client.models.list())
@@ -204,17 +213,19 @@ class OpenAIResponsesWrapper:
                 assistant with optional tool_calls, tool).
             tools: Tools in the ``{"type": "function", "function": {...}}`` shape.
             **kwargs: ``model``, ``max_tokens``, ``options`` (temperature),
-                ``response_schema`` (Pydantic model: strict json_schema output),
-                ``format`` ("json"), ``tool_choice``.
+                ``response_schema`` (Pydantic model: json_schema output), ``format``
+                ("json", only applied when an input message mentions JSON),
+                ``tool_choice``.
 
         Returns:
             The shared response dict: ``message`` (content, tool_calls,
             provider_items), ``usage``, ``done``; or ``error``/``refusal`` entries.
+            API failures are returned, not raised.
         """
         instructions, input_items = translate_messages_for_responses(messages)
 
         params: Dict[str, Any] = {
-            "model": kwargs.get("model", "gpt-5"),
+            "model": kwargs.get("model", "gpt-6-luna"),
             "input": input_items,
             "max_output_tokens": kwargs.get("max_tokens", self.max_tokens),
             # stateless: the transcript is replayed in full on every round
@@ -226,126 +237,105 @@ class OpenAIResponsesWrapper:
             params["tools"] = translate_tools_for_responses(tools)
         if kwargs.get("tool_choice") is not None:
             params["tool_choice"] = kwargs["tool_choice"]
-        if "options" in kwargs and "temperature" in kwargs["options"]:
+        if "temperature" in kwargs.get("options", {}):
             params["temperature"] = kwargs["options"]["temperature"]
         if self.reasoning_effort is not None:
             params["reasoning"] = {"effort": self.reasoning_effort}
         if self.reasoning_effort != "none":
-            # reasoning items can only be replayed with their encrypted content
+            # replay needs it; OpenAI's docs disagree on whether it is sent unasked
             params["include"] = ["reasoning.encrypted_content"]
         if "response_schema" in kwargs:
-            params["text"] = _json_schema_text_format(kwargs["response_schema"])
-        elif kwargs.get("format") == "json":
+            schema, strict = response_json_schema(kwargs["response_schema"])
+            params["text"] = {
+                "format": {
+                    "type": "json_schema",
+                    "name": schema_name(kwargs["response_schema"]),
+                    "schema": schema,
+                    "strict": strict,
+                }
+            }
+        # unlike chat completions, the instructions do not count
+        elif kwargs.get("format") == "json" and mentions_json(
+            messages, ("user", "assistant")
+        ):
             params["text"] = {"format": {"type": "json_object"}}
 
         logging.debug("Responses API parameters: %s", params)
 
         try:
-            response = self.client.responses.create(**params)
-        except APITimeoutError:
-            return {
-                "error": "Request timed out.",
-                "error_type": errors.TIMEOUT,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
-        except RateLimitError as e:
-            return {
-                "error": f"Rate limited: {e}",
-                "error_type": errors.RATE_LIMIT,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
-        except APIConnectionError as e:
-            return {
-                "error": f"Connection error: {e}",
-                "error_type": errors.CONNECTION,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
+            response = create_with_fallbacks(
+                self.client.responses.create,
+                params,
+                (DROP_INCLUDE, DROP_TEMPERATURE),
+                self._rejected,
+            )
+        except REQUEST_FAILURES as e:
+            return api_error_response(e, self.client.api_key)
 
-        return self._translate_response(response)
+        return redact_failure(self._translate_response(response), self.client.api_key)
 
     @staticmethod
     def _translate_response(response: Any) -> Dict[str, Any]:
-        output = list(getattr(response, "output", None) or [])
+        output = getattr(response, "output", None)
+        if not isinstance(output, list):
+            return bad_body_response()
         tool_calls: List[Dict[str, Any]] = []
         texts: List[str] = []
+        final_texts: List[str] = []  # of the messages marked as the answer
         refusal: Optional[str] = None
         for item in output:
-            item_type = getattr(item, "type", None)
-            if item_type == "function_call":
+            if item.type == "function_call":
                 tool_calls.append(
                     {"id": item.call_id, "name": item.name, "arguments": item.arguments}
                 )
-            elif item_type == "message":
-                for part in getattr(item, "content", None) or []:
-                    part_type = getattr(part, "type", None)
-                    if part_type == "output_text":
+            elif item.type == "message":
+                for part in item.content or []:
+                    if part.type == "output_text":
                         texts.append(part.text)
-                    elif part_type == "refusal":
+                        if item.phase == "final_answer":
+                            final_texts.append(part.text)
+                    elif part.type == "refusal":
                         refusal = part.refusal
 
-        usage = response.usage
-        input_details = getattr(usage, "input_tokens_details", None)
-        output_details = getattr(usage, "output_tokens_details", None)
-        usage_info = {
-            "prompt_tokens": usage.input_tokens,
-            "completion_tokens": usage.output_tokens,
-            "total_tokens": usage.total_tokens,
-            "cached_tokens": _usage_int(getattr(input_details, "cached_tokens", 0)),
-            "reasoning_tokens": _usage_int(
-                getattr(output_details, "reasoning_tokens", 0)
-            ),
-        }
+        usage_info = usage_counts(response.usage, "input", "output")
 
-        status = getattr(response, "status", None)
-        if status == "incomplete":
-            details = getattr(response, "incomplete_details", None)
-            reason = getattr(details, "reason", None)
+        if response.status == "failed":
+            code = getattr(response.error, "code", None)
+            return error_response(
+                f"Response failed: {getattr(response.error, 'message', code)}",
+                _FAILED_CODES.get(code, errors.REQUEST) if code else errors.SERVER,
+                usage_info,
+            )
+        if response.status == "cancelled":
+            return error_response(
+                "The response was cancelled.", errors.SERVER, usage_info
+            )
+        if response.status == "incomplete":
+            reason = getattr(response.incomplete_details, "reason", None)
             if reason == "max_output_tokens":
-                return {
-                    "error": "Response exceeded the maximum allowed length.",
-                    "error_type": errors.LENGTH,
-                    "content": None,
-                    "done": False,
-                    "usage": usage_info,
-                }
+                return length_response(usage_info)
             if reason == "content_filter":
-                return {
-                    "error": "Content was rejected by the content filter.",
-                    "error_type": errors.CONTENT_FILTER,
-                    "content": None,
-                    "done": False,
-                    "usage": usage_info,
-                }
+                return content_filter_response(usage_info)
+            return error_response(
+                f"Incomplete response: {reason}", errors.PROVIDER_SPECIFIC, usage_info
+            )
 
-        if refusal is not None and not tool_calls:
-            return {
-                "refusal": refusal,
-                "content": None,
-                "done": False,
-                "usage": usage_info,
-            }
-
-        message: Dict[str, Any] = {"content": "".join(texts)}
+        result = answer_response(
+            # commentary before the answer is not part of it
+            "".join(final_texts or texts),
+            tool_calls,
+            refusal,
+            response.status == "completed",
+            usage_info,
+        )
         if tool_calls:
-            message["tool_calls"] = tool_calls
-            # everything the model emitted this turn (reasoning, calls, text),
-            # replayed verbatim on the next request
-            message[PROVIDER_ITEMS] = [
-                item.model_dump(exclude_none=True) for item in output
-            ]
-
-        return {
-            "message": message,
-            "usage": usage_info,
-            "done": status == "completed" and not tool_calls,
-        }
-
-
-def _usage_int(value: Any) -> int:
-    return value if isinstance(value, int) else 0
+            # everything the model emitted this turn (reasoning, calls, text with
+            # its phase), replayed verbatim on the next request
+            result["message"][PROVIDER_ITEMS] = tag_provider_items(
+                OPENAI_RESPONSES,
+                [
+                    item.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    for item in output
+                ],
+            )
+        return result

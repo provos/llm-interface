@@ -1,81 +1,95 @@
 import unittest
-from datetime import datetime
 from unittest.mock import patch  # Added patch
 
 # Added llm_from_config import
-from llm_interface.llm_config import (
-    _parse_model_date,
-    llm_from_config,
-    supports_structured_output,
-)
+from llm_interface.llm_config import llm_from_config, supports_structured_output
 
 
 class TestLLMConfig(unittest.TestCase):
-    def test_base_models_without_dates(self):
-        """Test models that should always support structured outputs."""
-        self.assertTrue(supports_structured_output("gpt-4o"))
-        self.assertTrue(supports_structured_output("gpt-4o-mini"))
-        self.assertTrue(supports_structured_output("o3-mini"))
-        self.assertTrue(supports_structured_output("o1"))
+    def test_current_and_unknown_models_support_structured_outputs(self):
+        for model in (
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4o-mini-2024-07-18",
+            "gpt-4o-2024-08-06",
+            "gpt-4.1",
+            "gpt-4.1-mini-2025-04-14",
+            "gpt-5",
+            "gpt-5.6-luna",
+            "gpt-10-ultra-2030-01-01",
+            "o1",
+            "o1-2024-12-17",
+            "o3",
+            "o3-mini",
+            "o4-mini",
+            "ft:gpt-4o-mini-2024-07-18:org::id",
+            "unknown-model",
+        ):
+            with self.subTest(model=model):
+                self.assertTrue(supports_structured_output(model))
 
-    def test_dated_models(self):
-        """Test models with dates against their minimum version requirements."""
-        # Models meeting minimum date requirements
-        self.assertTrue(supports_structured_output("gpt-4o-mini-2024-07-18"))
-        self.assertTrue(supports_structured_output("gpt-4o-2024-08-06"))
-        self.assertTrue(supports_structured_output("gpt-4o-2024-11-20"))
-        self.assertTrue(supports_structured_output("o3-mini-2025-01-31"))
-        self.assertTrue(supports_structured_output("o1-2024-12-17"))
+    def test_legacy_models_do_not_support_structured_outputs(self):
+        for model in (
+            "gpt-3.5-turbo",
+            "gpt-4",
+            "gpt-4-0613",
+            "gpt-4-turbo",
+            "gpt-4o-2024-05-13",
+            "o1-mini",
+            "o1-mini-2024-09-12",
+            "o1-preview",
+            "ft:gpt-3.5-turbo-0125:org::id",
+            "ft:gpt-4:org::id",
+        ):
+            with self.subTest(model=model):
+                self.assertFalse(supports_structured_output(model))
 
-        # Models with dates before minimum requirements
-        self.assertFalse(supports_structured_output("gpt-4o-mini-2024-07-17"))
-        self.assertFalse(supports_structured_output("gpt-4o-2024-08-05"))
-        self.assertFalse(supports_structured_output("o3-mini-2025-01-30"))
-        self.assertFalse(supports_structured_output("o1-2024-12-16"))
+    @patch("llm_interface.llm_config.os.getenv", return_value="key")
+    def test_settings_reach_every_hosted_provider(self, _):
+        for provider, extra in (
+            ("openai", {}),
+            ("openai", {"openai_api": "chat"}),
+            ("anthropic", {}),
+            ("gemini", {}),
+            ("openrouter", {}),
+        ):
+            with self.subTest(provider=provider, **extra):
+                llm = llm_from_config(
+                    provider=provider,
+                    model_name="m",
+                    effort="high",
+                    timeout=12.0,
+                    max_tool_rounds=9,
+                    **extra,
+                )
+                wrapper = llm.client
+                self.assertEqual(llm.effort, "high")
+                self.assertEqual(llm.max_tool_rounds, 9)
+                self.assertEqual(wrapper.max_tokens, 16384)
+                effort = getattr(wrapper, "effort", None) or wrapper.reasoning_effort
+                self.assertEqual(effort, "high")
+                if provider == "openrouter":
+                    self.assertEqual(wrapper.timeout, 12.0)
+                elif provider != "gemini":
+                    self.assertEqual(wrapper.client.timeout, 12.0)
+                    # LLMInterface owns the retries
+                    self.assertEqual(wrapper.client.max_retries, 0)
 
-    def test_gpt5_models(self):
-        """Test that GPT-5 and its variants automatically support structured outputs."""
-        # Base GPT-5 models
-        self.assertTrue(supports_structured_output("gpt-5"))
-        self.assertTrue(supports_structured_output("gpt-5-mini"))
-        self.assertTrue(supports_structured_output("gpt-5-nano"))
+    @patch("llm_interface.llm_config.os.getenv", return_value="key")
+    def test_thinking_reaches_the_cache_key_for_anthropic_only(self, _):
+        thinking = {"type": "adaptive"}
+        for provider, expected in (("anthropic", thinking), ("openai", None)):
+            with self.subTest(provider=provider):
+                llm = llm_from_config(
+                    provider=provider, model_name="m", thinking=thinking
+                )
+                self.assertEqual(llm.thinking, expected)
 
-        # GPT-5 models with dates
-        self.assertTrue(supports_structured_output("gpt-5-2025-01-01"))
-        self.assertTrue(supports_structured_output("gpt-5-mini-2025-06-15"))
-        self.assertTrue(supports_structured_output("gpt-5-nano-2026-12-31"))
-
-        # Future GPT versions should also work
-        self.assertTrue(supports_structured_output("gpt-6"))
-        self.assertTrue(supports_structured_output("gpt-6-mini"))
-        self.assertTrue(supports_structured_output("gpt-10"))
-        self.assertTrue(supports_structured_output("gpt-10-ultra-2030-01-01"))
-
-    def test_unsupported_models(self):
-        """Test models that should not support structured outputs."""
-        self.assertFalse(supports_structured_output("o1-mini"))
-        self.assertFalse(supports_structured_output("o1-preview"))
-        self.assertFalse(supports_structured_output("unknown-model"))
-
-    def test_invalid_date_formats(self):
-        """Test models with invalid date formats."""
-        self.assertFalse(
-            supports_structured_output("gpt-4o-mini-2024-13-01")
-        )  # Invalid month
-        self.assertFalse(
-            supports_structured_output("gpt-4o-mini-2024-12-32")
-        )  # Invalid day
-        self.assertFalse(
-            supports_structured_output("gpt-4o-mini-invalid-date")
-        )  # Malformed date
-
-    def test_parse_model_date(self):
-        """Test date parsing from model names."""
-        self.assertEqual(_parse_model_date("model-2024-01-31"), datetime(2024, 1, 31))
-        self.assertEqual(_parse_model_date("model-2024-12-01"), datetime(2024, 12, 1))
-        self.assertIsNone(_parse_model_date("model-invalid-date"))
-        self.assertIsNone(_parse_model_date("model-2024-13-01"))  # Invalid month
-        self.assertIsNone(_parse_model_date("model"))  # No date
+    @patch("llm_interface.llm_config.os.getenv", return_value="key")
+    @patch("llm_interface.llm_config.GeminiWrapper")
+    def test_timeout_reaches_gemini(self, mock_wrapper, _):
+        llm_from_config(provider="gemini", model_name="m", timeout=12.0)
+        self.assertEqual(mock_wrapper.call_args.kwargs["timeout"], 12.0)
 
     @patch("llm_interface.llm_config.os.getenv")
     def test_support_flags_defaults(self, mock_getenv):
@@ -92,7 +106,7 @@ class TestLLMConfig(unittest.TestCase):
 
         # OpenAI - Does NOT support structured, supports JSON
         llm_openai_no_struct = llm_from_config(
-            provider="openai", model_name="gpt-4o-mini-2024-07-17"
+            provider="openai", model_name="gpt-4o-2024-05-13"
         )
         self.assertFalse(llm_openai_no_struct.support_structured_outputs)
         self.assertTrue(llm_openai_no_struct.support_json_mode)

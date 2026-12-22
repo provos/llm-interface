@@ -32,9 +32,7 @@ class TokenUsage(BaseModel):
         cache_creation_tokens (int): Number of prompt tokens written to the provider's
             prompt cache (if supported); billed at the cache-write rate
         reasoning_tokens (int): Number of tokens used for reasoning (if supported).
-            Reasoning tokens are part of completion_tokens. For Anthropic this is an
-            estimate: output tokens not accounted for by the visible text and tool calls
-            when the response contains thinking blocks
+            Reasoning tokens are part of completion_tokens
     """
 
     prompt_tokens: int = 0

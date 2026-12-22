@@ -13,54 +13,56 @@
 # limitations under the License.
 import json
 import logging
+import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Hashable,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Set,
+)
 
 from ollama import ListResponse
-from openai import pydantic_function_tool
 from openai import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
     APITimeoutError,
     BadRequestError,
-    ContentFilterFinishReasonError,
-    LengthFinishReasonError,
     OpenAI,
-    RateLimitError,
 )
 
 from . import errors
+from .errors import error_response, refusal_response
+from .schema import response_json_schema
+from .utils import (
+    clean_api_key,
+    image_content,
+    mentions_json,
+    redact_api_key,
+    translate_tool_call,
+)
 
 
 def translate_tools_for_openai(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Normalize messages for the OpenAI Chat Completions API without mutating the
+    Messages in the form the Chat Completions API accepts, without mutating the
     caller's messages or message dicts.
 
-    - Stringifies a dict-valued `function.arguments` on assistant `tool_calls`
-      entries (OpenAI requires a JSON string; a single assistant message may
-      carry multiple tool_calls and all are handled here).
-    - Strips keys that `ChatCompletionToolMessageParam` doesn't accept (`name`,
-      `is_error`) from `tool` role messages, keeping only `role`, `content`,
-      and `tool_call_id`.
+    Only the keys the API knows are sent, dict-valued `function.arguments` of
+    assistant tool calls are stringified, and `images` (file paths) on a message
+    become content parts.
     """
     translated_messages: List[Dict[str, Any]] = []
 
     for message in messages:
-        if "tool_calls" in message:
-            new_message = dict(message)
-            new_tool_calls = []
-            for tool_call in message["tool_calls"]:
-                new_tool_call = dict(tool_call)
-                function = new_tool_call.get("function")
-                if isinstance(function, dict) and isinstance(
-                    function.get("arguments"), dict
-                ):
-                    new_function = dict(function)
-                    new_function["arguments"] = json.dumps(function["arguments"])
-                    new_tool_call["function"] = new_function
-                new_tool_calls.append(new_tool_call)
-            new_message["tool_calls"] = new_tool_calls
-            translated_messages.append(new_message)
-        elif message.get("role") == "tool":
+        role = message.get("role")
+        if role == "tool":
             if not message.get("tool_call_id"):
                 raise ValueError(
                     "A tool message must carry the tool_call_id it answers; "
@@ -73,61 +75,171 @@ def translate_tools_for_openai(messages: List[Dict[str, Any]]) -> List[Dict[str,
                     "tool_call_id": message["tool_call_id"],
                 }
             )
-        else:
-            translated_messages.append(message)
+            continue
+
+        new_message = {"role": role, "content": message.get("content", "")}
+        if message.get("name"):
+            new_message["name"] = message["name"]
+        if message.get("images"):
+            new_message["content"] = image_content(
+                new_message["content"], message["images"]
+            )
+        if message.get("tool_calls"):
+            new_message["tool_calls"] = [
+                translate_tool_call(tool_call) for tool_call in message["tool_calls"]
+            ]
+        translated_messages.append(new_message)
 
     return translated_messages
 
 
-def transform_messages_with_images(
-    messages: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
+def schema_name(schema: type) -> str:
+    """A model's name as the API accepts it, e.g. ``Page_Item_`` for Page[Item]."""
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", schema.__name__)[:64]
+
+
+# 429 codes and types that waiting does not fix; so are *_spend_limit_exceeded
+_EXHAUSTED = {
+    "insufficient_quota",
+    "billing_not_active",
+    "credit_balance_exhausted",
+    "organization_usage_limit_exceeded",
+}
+
+
+def _status_error_type(e: APIStatusError) -> str:
+    if e.response.headers.get("x-should-retry") == "false":
+        return errors.REQUEST
+    if e.status_code == 429 and any(
+        value in _EXHAUSTED or str(value).endswith("_spend_limit_exceeded")
+        for value in (e.code, e.type)
+    ):
+        return errors.REQUEST
+    return errors.error_type_for_status(e.status_code)
+
+
+def api_error_response(e: Exception, api_key: str) -> Dict[str, Any]:
+    """The error dict for what the SDK raises for an API call: its API errors, or
+    a decoding error for a body it could not read."""
+    if isinstance(e, APITimeoutError):
+        return error_response("The request timed out.", errors.TIMEOUT)
+    if isinstance(e, APIConnectionError):
+        return error_response(f"Connection error: {e}", errors.CONNECTION)
+
+    message = redact_api_key(f"API error: {e}", api_key)
+    if not isinstance(e, APIStatusError):
+        # e.g. a response the SDK cannot make sense of
+        return error_response(message, errors.SERVER)
+    return error_response(
+        message,
+        _status_error_type(e),
+        retry_after=errors.parse_retry_after(e.response.headers),
+    )
+
+
+class Fallback(NamedTuple):
+    """A request parameter that some models reject, and what to send instead."""
+
+    warning: str
+    rejected: Callable[[BadRequestError, Dict[str, Any]], bool]
+    apply: Callable[[Dict[str, Any]], Dict[str, Any]]
+    # what the rejection is remembered under; None: does not apply to the request
+    key: Callable[[Dict[str, Any]], Optional[Hashable]]
+
+
+def _model_and_effort(params: Dict[str, Any]) -> Hashable:
+    effort = params.get("reasoning_effort") or params.get("reasoning", {}).get("effort")
+    return params["model"], effort
+
+
+def _rejects_temperature(e: BadRequestError, params: Dict[str, Any]) -> bool:
+    if "temperature" not in params or e.code in (
+        # a value out of range says nothing about the model
+        "decimal_above_max_value",
+        "decimal_below_min_value",
+    ):
+        return False
+    return e.param == "temperature" or (not e.param and "temperature" in str(e))
+
+
+DROP_TEMPERATURE = Fallback(
+    warning="does not accept this temperature; leaving it out",
+    rejected=_rejects_temperature,
+    apply=lambda params: {k: v for k, v in params.items() if k != "temperature"},
+    key=_model_and_effort,
+)
+
+# e.g. "Function tools with reasoning_effort are not supported for gpt-5.6-luna in
+# /v1/chat/completions. To use function tools, use /v1/responses or set
+# reasoning_effort to 'none'."
+NO_EFFORT_WITH_TOOLS = Fallback(
+    warning="only accepts function tools with reasoning_effort 'none' on chat "
+    "completions",
+    rejected=lambda e, params: bool(params.get("tools"))
+    and params.get("reasoning_effort") != "none"
+    and "reasoning_effort" in str(e)
+    and "not supported" in str(e),
+    apply=lambda params: {**params, "reasoning_effort": "none"},
+    key=lambda params: params["model"] if params.get("tools") else None,
+)
+
+
+# what an SDK call raises when the request fails; the decoding errors are for a
+# body that is not what its content type says
+REQUEST_FAILURES = (APIError, json.JSONDecodeError, UnicodeDecodeError)
+
+
+def bad_body_response() -> Dict[str, Any]:
+    return error_response("The response body was not an API response.", errors.SERVER)
+
+
+def create_with_fallbacks(
+    create: Callable[..., Any],
+    params: Dict[str, Any],
+    fallbacks: Sequence[Fallback],
+    known: Set[Hashable],
+) -> Any:
+    """``create(**params)``, adjusting what the model rejects and retrying once per
+    fallback. Fallbacks that led to success are remembered in ``known`` and applied
+    up front from then on.
+
+    Later fallbacks depend on what earlier ones change (whether a temperature is
+    accepted depends on the reasoning effort). So they are matched against a
+    rejection first, and one that applies voids what was concluded about those
+    after it. If an adjusted request is rejected for a reason no fallback handles,
+    the first rejection is raised.
     """
-    Transform messages to include base64-encoded images in OpenAI's required format.
+    used: List[Fallback] = []
+    first_error: Optional[BadRequestError] = None
+    while True:
+        attempt = params
+        for fallback in fallbacks:
+            if fallback in used or (fallback, fallback.key(attempt)) in known:
+                attempt = fallback.apply(attempt)
+        try:
+            response = create(**attempt)
+            break
+        except BadRequestError as e:
+            first_error = first_error or e
+            for fallback in reversed(fallbacks):
+                if fallback not in used and fallback.rejected(e, attempt):
+                    break
+            else:
+                try:
+                    raise first_error
+                finally:  # as below
+                    first_error = None
+            earlier = fallbacks[: fallbacks.index(fallback)]
+            used = [f for f in used if f in earlier] + [fallback]
 
-    Args:
-        messages (List[Dict[str, Any]]): Messages that may contain image paths
-
-    Returns:
-        List[Dict[str, Any]]: Transformed messages compatible with OpenAI's image API
-    """
-    from .utils import encode_image_to_base64
-
-    transformed_messages = []
-
-    for message in messages:
-        new_message = {"role": message["role"]}
-
-        if "images" in message and message["images"]:
-            # Message contains images, transform to OpenAI format
-            content_items = []
-
-            # Add text content if it exists
-            if "content" in message and message["content"]:
-                content_items.append({"type": "text", "text": message["content"]})
-
-            # Add image content
-            for image_path in message["images"]:
-                b64_image = encode_image_to_base64(image_path)
-                # Determine image type from file extension
-                image_type = image_path.split(".")[-1].lower()
-                content_items.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/{image_type};base64,{b64_image}"
-                        },
-                    }
-                )
-
-            new_message["content"] = content_items
-        else:
-            # Regular message without images
-            new_message["content"] = message.get("content", "")
-
-        transformed_messages.append(new_message)
-
-    return transformed_messages
+    # its traceback would keep this frame, and so the request, alive until a gc
+    first_error = None
+    for fallback in used:
+        entry = (fallback, fallback.key(attempt))
+        if entry not in known:
+            known.add(entry)
+            logging.warning("%s %s", attempt["model"], fallback.warning)
+    return response
 
 
 def convert_openai_models_to_ollama_response(openai_models_data) -> ListResponse:
@@ -167,18 +279,57 @@ def convert_openai_models_to_ollama_response(openai_models_data) -> ListResponse
     return ListResponse(models=ollama_models)
 
 
-def _json_schema_response_format(schema: Any) -> Dict[str, Any]:
-    """A strict ``json_schema`` response_format for a Pydantic model, built the
-    same way the SDK's ``parse`` helper builds it."""
-    strict_schema = pydantic_function_tool(schema)["function"]["parameters"]
+def usage_counts(usage: Any, prompt: str, completion: str) -> Dict[str, int]:
+    """The shared usage dict; the two APIs differ in what they call ``prompt`` and
+    ``completion`` tokens. Counts the API does not report are 0."""
+
+    def count(obj: Any, name: str) -> int:
+        return getattr(obj, name, None) or 0
+
+    prompt_details = getattr(usage, f"{prompt}_tokens_details", None)
+    completion_details = getattr(usage, f"{completion}_tokens_details", None)
     return {
-        "type": "json_schema",
-        "json_schema": {
-            "name": schema.__name__,
-            "schema": strict_schema,
-            "strict": True,
-        },
+        "prompt_tokens": count(usage, f"{prompt}_tokens"),
+        "completion_tokens": count(usage, f"{completion}_tokens"),
+        "total_tokens": count(usage, "total_tokens"),
+        "cached_tokens": count(prompt_details, "cached_tokens"),
+        "cache_creation_tokens": count(prompt_details, "cache_write_tokens"),
+        "reasoning_tokens": count(completion_details, "reasoning_tokens"),
     }
+
+
+def length_response(usage: Dict[str, int]) -> Dict[str, Any]:
+    return error_response(
+        "Response exceeded the maximum allowed length.", errors.LENGTH, usage
+    )
+
+
+def content_filter_response(usage: Dict[str, int]) -> Dict[str, Any]:
+    return error_response(
+        "Content was rejected by the content filter.", errors.CONTENT_FILTER, usage
+    )
+
+
+def answer_response(
+    content: str,
+    tool_calls: List[Dict[str, Any]],
+    refusal: Optional[str],
+    done: bool,
+    usage: Dict[str, int],
+) -> Dict[str, Any]:
+    """The response for an answer the API reports as complete: tool calls, text,
+    a refusal, or (an error) nothing at all."""
+    if not tool_calls:
+        if refusal:
+            return refusal_response(refusal, usage)
+        if not content.strip():
+            return error_response(
+                "The response was empty.", errors.PROVIDER_SPECIFIC, usage
+            )
+    message: Dict[str, Any] = {"content": content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return {"message": message, "usage": usage, "done": done and not tool_calls}
 
 
 class OpenAIWrapper:
@@ -198,61 +349,16 @@ class OpenAIWrapper:
                 every request for reasoning models (e.g. "none", "low", "medium",
                 "high"). None leaves the model default.
         """
-        self.client = OpenAI(api_key=api_key, timeout=timeout)
+        api_key = clean_api_key(api_key, "OpenAI")
+        # LLMInterface does the retrying
+        self.client = OpenAI(api_key=api_key, timeout=timeout, max_retries=0)
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
-        # models (gpt-5.6-luna on chat completions) that only accept function
-        # tools with reasoning_effort "none"; filled in after the first rejection
-        self._effort_rejected_with_tools: Set[str] = set()
+        # parameters models rejected, see create_with_fallbacks
+        self._rejected: Set[Hashable] = set()
 
     def list(self) -> ListResponse:
         return convert_openai_models_to_ollama_response(self.client.models.list())
-
-    def _complete(
-        self,
-        api_params: Dict[str, Any],
-        tools: Optional[List[Dict[str, Any]]],
-        kwargs: Dict[str, Any],
-    ):
-        """One request. Returns (response, message, content), or a refusal dict."""
-        if "response_schema" in kwargs:
-            schema = kwargs["response_schema"]
-            strict_tools = all(
-                tool.get("function", {}).get("strict") for tool in (tools or [])
-            )
-            if strict_tools:
-                # `client.beta.chat.completions.parse` is deprecated in openai
-                # 3.x; use the stable `client.chat.completions.parse` instead.
-                response = self.client.chat.completions.parse(
-                    response_format=schema,
-                    **api_params,
-                )
-                message = response.choices[0].message
-
-                # Check for refusal
-                if "refusal" in message:
-                    return {"refusal": message.refusal, "content": None, "done": False}
-
-                return response, message, message.parsed
-
-            # parse() refuses to run with non-strict function tools (any tool
-            # with an optional parameter). Ask for the schema as a strict
-            # json_schema response_format instead and hand the JSON text back;
-            # LLMInterface validates it against the model.
-            response = self.client.chat.completions.create(
-                response_format=_json_schema_response_format(schema),
-                **api_params,
-            )
-            message = response.choices[0].message
-            if getattr(message, "refusal", None):
-                return {"refusal": message.refusal, "content": None, "done": False}
-            return response, message, message.content
-
-        if "format" in kwargs and kwargs["format"] == "json":
-            api_params["response_format"] = {"type": "json_object"}
-        response = self.client.chat.completions.create(**api_params)
-        message = response.choices[0].message
-        return response, message, message.content
 
     def chat(
         self,
@@ -268,172 +374,95 @@ class OpenAIWrapper:
         to specific JSON schemas if a `response_schema` is provided.
 
         Args:
-            messages (List[Dict[str, str]]): A list of dictionaries representing the conversation
-                                             history, where each dictionary contains 'role' (e.g., 'system',
-                                             'user', 'assistant') and 'content' (the message text).
-            tools (Optional[List[Dict[str, Any]]]): List of tools to be used in the conversation.
-            **kwargs: Additional parameters that can include:
-                - model (str): The OpenAI model to be used. Defaults to 'gpt-3.5-turbo' if not specified.
-                - max_tokens (int): Maximum number of tokens for the API call. Defaults to the instance's max_tokens.
-                - temperature (float): The temperature setting for the response generation.
-                - response_schema (Type[BaseModel]): An optional Pydantic model for structured output.
-                - tool_choice (str | dict): Forwarded as-is to the API (e.g. "none", "auto").
+            messages: Conversation in the shared message format (system, user with
+                optional ``images`` paths, assistant with optional tool_calls, tool).
+            tools: Tools in the ``{"type": "function", "function": {...}}`` shape.
+            **kwargs: ``model``, ``max_tokens``, ``options`` (temperature),
+                ``response_schema`` (Pydantic model), ``format`` ("json", only
+                applied when a message mentions JSON), ``tool_choice``.
 
         Returns:
-            Dict[str, Any]: If a `response_schema` is specified, returns a dictionary containing parsed content
-                            according to the schema. If the model refuses the request, it returns a refusal message.
-                            Without a `response_schema`, it returns the OpenAI response formatted with the message content.
-
-        Raises:
-            Exception: Propagates any exceptions raised during the API interaction.
-
-        Additional support for image-based messages with the following format:
-        {'role': 'user', 'content': 'text prompt', 'images': ['/path/to/image1.jpg', '/path/to/image2.jpg']}
+            The shared response dict: ``message`` (content, tool_calls), ``usage``,
+            ``done``; or ``error``/``refusal`` entries. API failures are returned,
+            not raised.
         """
-        # Check if any messages contain images
-        has_images = any("images" in message for message in messages)
-
-        if has_images:
-            # Transform messages to include base64-encoded images
-            messages = transform_messages_with_images(messages)
-        else:
-            # Standard message format transformation for tool calls
-            messages = translate_tools_for_openai(messages)
-
-        api_params = {
-            "model": kwargs.get("model", "gpt-3.5-turbo"),
-            "messages": messages,
+        params: Dict[str, Any] = {
+            "model": kwargs.get("model", "gpt-6-luna"),
+            "messages": translate_tools_for_openai(messages),
             "max_completion_tokens": kwargs.get("max_tokens", self.max_tokens),
         }
-
         if tools:
-            # Convert tools to OpenAI function format which at the moment is identical to the tool format
-            api_params["tools"] = tools
-
-        if "options" in kwargs:
-            if "temperature" in kwargs["options"]:
-                api_params["temperature"] = kwargs["options"]["temperature"]
-
+            # the shared tool format is the OpenAI function format
+            params["tools"] = tools
+        if "temperature" in kwargs.get("options", {}):
+            params["temperature"] = kwargs["options"]["temperature"]
         if kwargs.get("tool_choice") is not None:
-            api_params["tool_choice"] = kwargs["tool_choice"]
+            params["tool_choice"] = kwargs["tool_choice"]
+        if self.reasoning_effort is not None:
+            params["reasoning_effort"] = self.reasoning_effort
 
-        if tools and api_params["model"] in self._effort_rejected_with_tools:
-            api_params["reasoning_effort"] = "none"
-        elif self.reasoning_effort is not None:
-            api_params["reasoning_effort"] = self.reasoning_effort
+        if "response_schema" in kwargs:
+            schema, strict = response_json_schema(kwargs["response_schema"])
+            params["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name(kwargs["response_schema"]),
+                    "schema": schema,
+                    "strict": strict,
+                },
+            }
+        elif kwargs.get("format") == "json" and mentions_json(
+            messages, ("system", "developer", "user", "assistant")
+        ):
+            params["response_format"] = {"type": "json_object"}
 
-        logging.debug("API parameters: %s", api_params)
+        logging.debug("API parameters: %s", params)
 
         try:
-            try:
-                completed = self._complete(api_params, tools, kwargs)
-            except BadRequestError as e:
-                message_text = str(e)
-                if (
-                    tools
-                    and "reasoning_effort" in message_text
-                    and "not supported" in message_text
-                    and api_params.get("reasoning_effort") != "none"
-                ):
-                    # e.g. "Function tools with reasoning_effort are not supported
-                    # for gpt-5.6-luna in /v1/chat/completions. To use function
-                    # tools, use /v1/responses or set reasoning_effort to 'none'."
-                    logging.warning(
-                        "%s only accepts function tools with reasoning_effort "
-                        "'none' on chat completions; retrying that way",
-                        api_params["model"],
-                    )
-                    self._effort_rejected_with_tools.add(api_params["model"])
-                    api_params["reasoning_effort"] = "none"
-                    completed = self._complete(api_params, tools, kwargs)
-                else:
-                    raise
-            if isinstance(completed, dict):
-                return completed  # a refusal
-            response, message, content = completed
-
-            # Log the usage details
-            usage = response.usage
-            logging.info(
-                "Usage details - Prompt tokens: %d, Completion tokens: %d, Total tokens: %d, Cached tokens: %d, Reasoning tokens: %d",
-                usage.prompt_tokens,
-                usage.completion_tokens,
-                usage.total_tokens,
-                (
-                    usage.prompt_tokens_details.cached_tokens
-                    if usage.prompt_tokens_details
-                    else 0
-                ),
-                (
-                    usage.completion_tokens_details.reasoning_tokens
-                    if usage.completion_tokens_details
-                    else 0
-                ),
+            response = create_with_fallbacks(
+                self.client.chat.completions.create,
+                params,
+                (NO_EFFORT_WITH_TOOLS, DROP_TEMPERATURE),
+                self._rejected,
             )
+        except REQUEST_FAILURES as e:
+            return api_error_response(e, self.client.api_key)
 
-            return_message = {
-                "message": {"content": content},
-                "usage": {
-                    "prompt_tokens": usage.prompt_tokens,
-                    "completion_tokens": usage.completion_tokens,
-                    "total_tokens": usage.total_tokens,
-                },
-                "done": response.choices[0].finish_reason == "stop",
-            }
-            if usage.prompt_tokens_details:
-                return_message["usage"]["cached_tokens"] = (
-                    usage.prompt_tokens_details.cached_tokens or 0
-                )
-            if usage.completion_tokens_details:
-                return_message["usage"]["reasoning_tokens"] = (
-                    usage.completion_tokens_details.reasoning_tokens or 0
-                )
-            # Check for tool calls
-            if message.tool_calls:
-                return_message["message"]["tool_calls"] = [
-                    {
-                        "id": tool_call.id,
-                        "name": tool_call.function.name,
-                        "arguments": tool_call.function.arguments,
-                    }
-                    for tool_call in message.tool_calls
-                ]
+        return self._translate_response(response)
 
-            return return_message
-        except LengthFinishReasonError:
-            # Handle the length error
-            return {
-                "error": "Response exceeded the maximum allowed length.",
-                "error_type": errors.LENGTH,
-                "content": None,
-                "done": False,
-                "usage": None,
+    @staticmethod
+    def _translate_response(response: Any) -> Dict[str, Any]:
+        choices = getattr(response, "choices", None)
+        if not isinstance(choices, list) or any(
+            getattr(choice, "message", None) is None for choice in choices
+        ):
+            return bad_body_response()
+        usage = usage_counts(response.usage, "prompt", "completion")
+        logging.info("Usage details - %s", usage)
+
+        if not response.choices:
+            return error_response(
+                "The response was empty.", errors.PROVIDER_SPECIFIC, usage
+            )
+        choice = response.choices[0]
+        if choice.finish_reason == "length":
+            return length_response(usage)
+        if choice.finish_reason == "content_filter":
+            return content_filter_response(usage)
+
+        message = choice.message
+        tool_calls = [
+            {
+                "id": tool_call.id,
+                "name": tool_call.function.name,
+                "arguments": tool_call.function.arguments,
             }
-        except ContentFilterFinishReasonError:
-            # Handle the content filter error
-            return {
-                "error": "Content was rejected by the content filter.",
-                "error_type": errors.CONTENT_FILTER,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
-        except RateLimitError as e:
-            return {
-                "error": f"Rate limited: {e}",
-                "error_type": errors.RATE_LIMIT,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
-        except APITimeoutError:
-            # Handle the timeout error
-            return {
-                "error": "The request timed out.",
-                "error_type": errors.TIMEOUT,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
-        except Exception as e:
-            raise e
+            for tool_call in message.tool_calls or []
+        ]
+        return answer_response(
+            message.content or "",
+            tool_calls,
+            message.refusal,
+            choice.finish_reason == "stop",
+            usage,
+        )

@@ -16,20 +16,20 @@ import json
 import logging
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type
+from typing import Any, Callable, Dict, List, Optional, Type
 
 import diskcache
 from dotenv import load_dotenv
 from ollama import Client, ListResponse
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, ValidationError, create_model
 
 from . import errors
 from .llm_tool import Tool
 from .ollama import OllamaWrapper
-from .pydantic_output_parser import MinimalPydanticOutputParser
 from .remote_ollama import RemoteOllama
+from .schema import get_format_instructions, supports_strict
 from .token_usage import TokenUsage
-from .utils import setup_logging
+from .utils import PROVIDER_ITEMS, setup_logging
 
 # Load environment variables from .env.local file
 load_dotenv(".env.local")
@@ -47,8 +47,28 @@ class ModelError(Exception):
     pass
 
 
+class ProviderError(ModelError):
+    """The provider could not be reached or did not accept the request, so there
+    is no answer from the model.
+
+    Attributes:
+        error_type (Optional[str]): One of the constants in ``llm_interface.errors``.
+    """
+
+    def __init__(self, message: str, error_type: Optional[str] = None):
+        super().__init__(message)
+        self.error_type = error_type
+
+
 # seconds to wait (times the attempt number) after a provider rate limit
 RATE_LIMIT_RETRY_DELAY = 15.0
+
+# longest delay in seconds that a provider can ask for with `retry_after`
+MAX_RETRY_AFTER = 120.0
+
+
+def _is_blank(content: Any) -> bool:
+    return content is None or (isinstance(content, str) and not content.strip())
 
 
 class LLMInterface:
@@ -75,6 +95,10 @@ class LLMInterface:
         retry_delay (float): Delay in seconds between retries for API requests.
         max_tool_rounds (int): Maximum number of tool-call round-trips allowed in a single
             chat() call before a final answer is forced. Defaults to 5.
+        effort (Optional[str]): Reasoning effort the client was configured with. Only
+            used to keep cached responses of different efforts apart.
+        thinking (Optional[Dict[str, Any]]): Extended thinking configuration of the
+            client. Only used for the cache, like ``effort``.
 
     Example:
         >>> llm = LLMInterface(
@@ -116,6 +140,8 @@ class LLMInterface:
         max_retries: int = 3,
         retry_delay: float = 2.0,
         max_tool_rounds: int = 5,
+        effort: Optional[str] = None,
+        thinking: Optional[Dict[str, Any]] = None,
     ):
         self.model_name = model_name
         self.client = client if client else OllamaWrapper(host=host, timeout=timeout)
@@ -126,6 +152,8 @@ class LLMInterface:
         self.max_retries = max_retries
         self.retry_delay = retry_delay
         self.max_tool_rounds = max_tool_rounds
+        self.effort = effort
+        self.thinking = thinking
 
         self.logger = setup_logging(
             logs_dir=log_dir, logs_prefix="llm_interface", logger_name=__name__
@@ -167,27 +195,25 @@ class LLMInterface:
         # Create ordered field definitions with thinking first
         field_definitions = {
             "thinking": (str, Field(..., description="Model's thinking process")),
+            **{
+                name: (field.annotation, field)
+                for name, field in output_object.model_fields.items()
+            },
         }
-
-        # Add all existing fields from the original model
-        for field_name, field in output_object.model_fields.items():
-            field_definitions[field_name] = (
-                field.annotation,
-                field.default if field.default != ... else ...,
-            )
 
         # Create new model with ordered fields
         new_model = create_model(
             f"{output_object.__name__}WithThinking", **field_definitions
         )
+        # an answer without the thinking is still a valid answer
+        new_model.__answer_schema__ = output_object
 
         return new_model
 
     def _execute_tool_calls(
         self,
-        tool_calls: List[Dict[str, Any]],
+        message: Dict[str, Any],
         tools: List[Tool],
-        assistant_extra: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Execute every tool call made in a single assistant turn, as one unit.
 
@@ -204,11 +230,10 @@ class LLMInterface:
         the conversation continues and the model gets a chance to recover.
 
         Args:
-            tool_calls (List[Dict[str, Any]]): The tool calls from the assistant's response.
+            message (Dict[str, Any]): The message of the assistant's response. Its text
+                and the provider state under PROVIDER_ITEMS are kept next to the
+                tool calls, so the client can replay them on the next request.
             tools (List[Tool]): The tools available for execution.
-            assistant_extra (Optional[Dict[str, Any]]): Extra keys to keep on the
-                assistant message, e.g. provider-specific items a client needs to
-                replay on the next request.
 
         Returns:
             List[Dict[str, Any]]: ``[assistant_message, tool_message, ...]`` - one
@@ -219,7 +244,7 @@ class LLMInterface:
         assistant_tool_calls: List[Dict[str, Any]] = []
         tool_messages: List[Dict[str, Any]] = []
 
-        for tool_call in tool_calls:
+        for tool_call in message["tool_calls"]:
             tool_name = tool_call.get("name") or tool_call.get("function", {}).get(
                 "name"
             )
@@ -299,11 +324,11 @@ class LLMInterface:
 
         assistant_message: Dict[str, Any] = {
             "role": "assistant",
-            "content": "",
+            "content": message.get("content") or "",
             "tool_calls": assistant_tool_calls,
         }
-        if assistant_extra:
-            assistant_message.update(assistant_extra)
+        if message.get(PROVIDER_ITEMS):
+            assistant_message[PROVIDER_ITEMS] = message[PROVIDER_ITEMS]
 
         return [assistant_message] + tool_messages
 
@@ -314,6 +339,8 @@ class LLMInterface:
         tool_content: str,
         temperature: Optional[float] = None,
         cache_salt: Optional[str] = None,
+        effort: Optional[str] = None,
+        thinking: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Create a hash of the prompt for caching.
 
@@ -325,14 +352,85 @@ class LLMInterface:
             cache_salt (Optional[str]): Optional extra value mixed into the hash so
                 callers whose tools read external state (e.g. files on disk) can
                 invalidate the response cache without changing the conversation.
+            effort (Optional[str]): Reasoning effort, if any.
+            thinking (Optional[Dict[str, Any]]): Extended thinking configuration, if any.
         """
         return self._generate_hash(
             model_name
             + (f"-{temperature}" if temperature is not None else "")
             + message_content
             + tool_content
+            + (f"-effort={effort}" if effort else "")
+            + (f"-thinking={json.dumps(thinking, sort_keys=True)}" if thinking else "")
             + (f"-{cache_salt}" if cache_salt else "")
         )
+
+    def _parse_structured(self, text: str, schema: Type[BaseModel]) -> BaseModel:
+        """Validate JSON text against a model. Code fences and prose around the
+        JSON are tolerated.
+
+        Raises:
+            ValidationError: If the text does not contain a valid instance.
+        """
+        try:
+            return schema.model_validate_json(text)
+        except ValidationError:
+            stripped = self._strip_text_from_json_response(text)
+            answer = schema.model_validate_json(stripped)
+            if not answer.model_fields_set:
+                raise  # a stray "{}" in the prose, not an answer
+            return answer
+
+    def _usable_response(
+        self, response: Dict[str, Any], response_schema: Optional[Type[BaseModel]]
+    ) -> Optional[Dict[str, Any]]:
+        """The response if it may be stored in, or served from, the cache, else None.
+
+        Errors, empty answers and answers that do not fit the schema would
+        otherwise fail this prompt on every later call without reaching the
+        provider.
+        """
+        if "error" in response:
+            return None
+        if "refusal" in response:
+            return response
+
+        message = response["message"]
+        content = message["content"]
+        if _is_blank(content):
+            return None
+        # versions before 0.3.0 cached answers that were cut off
+        if response.get("done") is False and not message.get("tool_calls"):
+            return None
+        try:
+            if isinstance(content, BaseModel):
+                # Versions before 0.3.0 cached model objects. Their class may have
+                # changed since, and the provider may have silently emptied
+                # open-ended fields.
+                if response_schema is None or not supports_strict(response_schema):
+                    return None
+                text = content.model_dump_json(by_alias=True, warnings=False)
+                if response_schema.model_validate_json(text) != content:
+                    return None
+                return {**response, "message": {"content": text}}
+            if response_schema is not None:
+                self._parse_structured(content, response_schema)
+        except Exception:  # validators of the model may raise anything
+            return None
+        return response
+
+    def _get_cached(
+        self, prompt_hash: str, response_schema: Optional[Type[BaseModel]]
+    ) -> Optional[Dict[str, Any]]:
+        """The cached response, or None when there is none that can be used."""
+        try:
+            response = self.disk_cache.get(prompt_hash)
+        except Exception as e:  # e.g. a pickled class that no longer exists
+            self.logger.warning("Ignoring unreadable cache entry: %s", e)
+            return None
+        if response is None:
+            return None
+        return self._usable_response(response, response_schema)
 
     def _chat_once(
         self,
@@ -343,12 +441,13 @@ class LLMInterface:
     ) -> Dict[str, Any]:
         """Make a single request to the underlying client.
 
-        Retries on timeout/connection errors (per ``self.max_retries`` /
-        ``self.retry_delay``) and updates ``token_usage`` from the response.
+        Retries transient errors (per ``self.max_retries`` /
+        ``self.retry_delay``) and updates ``token_usage`` from the response. An
+        error response may carry ``retry_after``, the seconds the provider asked
+        to wait.
         """
         retry_count = 0
-        response: Dict[str, Any] = {}
-        while retry_count <= self.max_retries:
+        while True:
             response = self.client.chat(
                 model=self.model_name,
                 tools=converted_tools,
@@ -358,50 +457,47 @@ class LLMInterface:
 
             self.logger.info("Received chat response: %s", response)
 
-            # Check for a transient error: timeouts, connection problems and
-            # rate limits are retried with a growing delay
             error_type = response.get("error_type") if "error" in response else None
-            if error_type in (errors.TIMEOUT, errors.CONNECTION, errors.RATE_LIMIT):
-                retry_count += 1
-                if retry_count <= self.max_retries:
-                    delay = self.retry_delay * retry_count
-                    if error_type == errors.RATE_LIMIT:
-                        # per-minute token limits need real time to clear
-                        delay = max(delay, RATE_LIMIT_RETRY_DELAY * retry_count)
-                    self.logger.warning(
-                        "Request error (%s). Retrying (%d/%d) after %.1f seconds...",
-                        response["error"],
-                        retry_count,
-                        self.max_retries,
-                        delay,
-                    )
-                    time.sleep(delay)
-                    continue
-                else:
-                    self.logger.error(
-                        "Request failed out after %d retries.", self.max_retries
-                    )
-                    break
-            else:
-                # Not a timeout error, proceed normally
+            if error_type not in errors.RETRYABLE:
                 break
+            if retry_count >= self.max_retries:
+                self.logger.error("Request failed after %d retries.", retry_count)
+                break
+
+            retry_count += 1
+            delay = self.retry_delay * retry_count
+            retry_after = response.get("retry_after")
+            if retry_after is not None:
+                delay = max(delay, min(retry_after, MAX_RETRY_AFTER))
+            elif error_type == errors.RATE_LIMIT:
+                # per-minute token limits need real time to clear
+                delay = max(delay, RATE_LIMIT_RETRY_DELAY * retry_count)
+            self.logger.warning(
+                "Request error (%s). Retrying (%d/%d) after %.1f seconds...",
+                response["error"],
+                retry_count,
+                self.max_retries,
+                delay,
+            )
+            time.sleep(delay)
 
         # Special handling for Ollama client
         if isinstance(self.client, Client):
             token_usage.update(
-                prompt_tokens=response.get("prompt_eval_count", 0),
-                completion_tokens=response.get("eval_count", 0),
+                prompt_tokens=response.get("prompt_eval_count") or 0,
+                completion_tokens=response.get("eval_count") or 0,
             )
         # Extract token usage information from response if available
         elif response.get("usage"):
+            # counts that the provider does not know are None
             usage_data = response["usage"]
             token_usage.update(
-                prompt_tokens=usage_data.get("prompt_tokens", 0),
-                completion_tokens=usage_data.get("completion_tokens", 0),
-                total_tokens=usage_data.get("total_tokens", 0),
-                cached_tokens=usage_data.get("cached_tokens", 0),
-                reasoning_tokens=usage_data.get("reasoning_tokens", 0),
-                cache_creation_tokens=usage_data.get("cache_creation_tokens", 0),
+                prompt_tokens=usage_data.get("prompt_tokens") or 0,
+                completion_tokens=usage_data.get("completion_tokens") or 0,
+                total_tokens=usage_data.get("total_tokens") or 0,
+                cached_tokens=usage_data.get("cached_tokens") or 0,
+                reasoning_tokens=usage_data.get("reasoning_tokens") or 0,
+                cache_creation_tokens=usage_data.get("cache_creation_tokens") or 0,
             )
 
         return response
@@ -446,14 +542,17 @@ class LLMInterface:
             str: The content of the chat response message
 
         Raises:
+            ProviderError: If the provider fails or rejects the request
             ModelError: If the model returns an error or refuses the request
 
         Note:
             - Caching is based on a hash of the model name, messages, tools, temperature,
-              and (if provided) cache_salt
+              and (if provided) effort, thinking and cache_salt
+            - Empty answers, and answers that do not fit the response_schema, are not cached
             - Supports up to ``max_tool_rounds`` sequential tool-call rounds per conversation;
               if the model still wants to call tools after the limit is reached, one final
-              request is made with ``tool_choice="none"`` to force a textual answer
+              request is made with ``tool_choice="none"`` to force a textual answer;
+              it is an error if that still only contains tool calls
             - Compatible with both OpenAI and Ollama clients
         """
         # Use provided token_usage or default to self.token_usage
@@ -482,12 +581,19 @@ class LLMInterface:
             tool_content=tool_content,
             temperature=temperature,
             cache_salt=cache_salt,
+            effort=self.effort,
+            thinking=self.thinking,
         )
 
         self.logger.info("Chatting with messages: %s", messages)
 
         # Check if prompt response is in cache
-        response = self.disk_cache.get(prompt_hash)
+        expected_schema = None
+        if allow_json_mode:
+            expected_schema = getattr(
+                response_schema, "__answer_schema__", response_schema
+            )
+        response = self._get_cached(prompt_hash, expected_schema)
 
         if response is None:
             kwargs: Dict[str, Any] = {}
@@ -535,18 +641,9 @@ class LLMInterface:
 
                 self.logger.info("Received tool calls: %s", tool_calls)
                 # Execute all tool calls from this turn as one unit and add
-                # the results to the conversation. Clients that replay their
-                # own output items (the Responses API) keep them on the
-                # assistant message.
-                assistant_extra = None
-                if getattr(self.client, "keeps_provider_items", False):
-                    assistant_extra = {
-                        key: value
-                        for key, value in response.get("message", {}).items()
-                        if key not in ("content", "tool_calls")
-                    }
+                # the results to the conversation
                 tool_messages = self._execute_tool_calls(
-                    tool_calls, tools or [], assistant_extra=assistant_extra
+                    response["message"], tools or []
                 )
                 current_messages.extend(tool_messages)
 
@@ -579,6 +676,13 @@ class LLMInterface:
                     response = self._chat_once(
                         current_messages, converted_tools, final_kwargs, token_usage
                     )
+                    message = response.get("message") or {}
+                    if message.get("tool_calls") and _is_blank(message.get("content")):
+                        response = {
+                            "error": "The model kept calling tools instead of "
+                            "giving a final answer.",
+                            "error_type": errors.PROVIDER_SPECIFIC,
+                        }
                     break
 
                 self.logger.info("Chatting with messages: %s", current_messages)
@@ -587,11 +691,8 @@ class LLMInterface:
                 transcript.clear()
                 transcript.extend(current_messages)
 
-            # Cache the response with hashed prompt as key. Errors are not
-            # cached: a timeout, rate limit or server error that outlasted the
-            # retries would otherwise fail this prompt on every later call
-            # without reaching the provider.
-            if "error" not in response:
+            # Cache the response with hashed prompt as key
+            if self._usable_response(response, expected_schema) is not None:
                 try:
                     self.disk_cache.set(prompt_hash, response)
                 except Exception as e:
@@ -599,7 +700,11 @@ class LLMInterface:
 
         if "error" in response:
             self.logger.error("Error in chat response: %s", response["error"])
-            raise ModelError("Generic error: " + response["error"])
+            message = "Generic error: " + response["error"]
+            error_type = response.get("error_type")
+            if error_type in errors.PROVIDER_FAILURES:
+                raise ProviderError(message, error_type)
+            raise ModelError(message)
         elif "refusal" in response:
             self.logger.error("Model refused the request: %s", response["refusal"])
             raise ModelError("Model refusal: " + response["refusal"])
@@ -630,7 +735,7 @@ class LLMInterface:
             temperature (Optional[float], optional): Sampling temperature for response generation.
                 Higher values make output more random, lower values more deterministic. Defaults to None.
             response_schema (Optional[Type[BaseModel]], optional): Pydantic model defining the expected response structure.
-                If provided, the response will be parsed according to this schema. Defaults to None.
+                If provided, the model is asked for JSON that fits it. The answer is not validated. Defaults to None.
             token_usage (Optional[TokenUsage]): Object to track token usage. If None, uses self.token_usage.
             allow_json_mode (bool): Whether to allow JSON mode for the response. Defaults to True. Set False for a straight chat experience.
             max_tool_rounds (Optional[int]): Per-call override for the number of tool-call round-trips
@@ -639,10 +744,11 @@ class LLMInterface:
                 external state (e.g. files) so a stale cached response can be invalidated on demand.
 
         Returns:
-            str: The LLM's response text, stripped of leading/trailing whitespace if string,
-                or the structured response if a schema was provided.
+            str: The LLM's response text, stripped of leading/trailing whitespace. With a
+                response_schema this is JSON text; use ``generate_pydantic`` to get an object.
 
         Raises:
+            ProviderError: If the provider fails or rejects the request
             ModelError: If the model returns an error or refuses the request
         """
         # Use provided token_usage or default to self.token_usage
@@ -695,7 +801,7 @@ class LLMInterface:
         self,
         prompt_template: str,
         output_schema: Type[BaseModel],
-        system: str = "",
+        system: Optional[str] = "",
         tools: Optional[List[Tool]] = None,
         logger: Optional[logging.Logger] = None,
         debug_saver: Optional[Callable[[str, Dict[str, Any], BaseModel], None]] = None,
@@ -719,7 +825,8 @@ class LLMInterface:
         Args:
             prompt_template (str): The template containing placeholders for formatting the prompt.
             output_schema (Type[BaseModel]): A Pydantic model that defines the expected schema of the output data.
-            system (str): An optional system prompt used during the generation process.
+            system (Optional[str]): The system prompt used during the generation process. None sends no
+                system message.
             logger (Optional[logging.Logger]): An optional logger for recording the generated prompt and events.
             debug_saver (Optional[Callable[[str, Dict[str, Any], BaseModel], None]]): An optional callback for saving debugging information,
                 which receives the prompt and the response.
@@ -735,11 +842,13 @@ class LLMInterface:
         Returns:
             Optional[BaseModel]: An instance of the specified Pydantic model with generated data if successful,
             or None if all attempts at generation fail or the response is invalid.
+
+        Raises:
+            ProviderError: If the provider fails or rejects the request, which asking the model
+                again cannot fix.
         """
         # Use provided token_usage or default to self.token_usage
         token_usage = token_usage or self.token_usage
-
-        parser = MinimalPydanticOutputParser(pydantic_object=output_schema)
 
         formatted_prompt = self.generate_full_prompt(
             prompt_template=prompt_template, system=system, **kwargs
@@ -750,7 +859,7 @@ class LLMInterface:
             logger.info("Generated prompt: %s", formatted_prompt)
 
         messages = []
-        if self.support_system_prompt:
+        if self.support_system_prompt and system is not None:
             messages.append({"role": "system", "content": system})
         message = {"role": "user", "content": formatted_prompt}
         if images:
@@ -781,8 +890,9 @@ class LLMInterface:
                     cache_salt=cache_salt,
                     transcript=transcript,
                 )
+            except ProviderError:
+                raise
             except ModelError as e:
-                raw_response = None
                 messages = (transcript or messages) + [
                     {"role": "assistant", "content": str(e)},
                     {
@@ -792,27 +902,26 @@ class LLMInterface:
                 ]
                 continue
 
-            if self.support_structured_outputs:
-                # If the model supports structured outputs, we should get a Pydantic object directly
-                # or a string that can be parsed directly
-                try:
-                    if raw_response is None:
-                        response = None
-                        error_message = "The model refused the request"
-                    elif isinstance(raw_response, BaseModel):
-                        response = raw_response
-                        error_message = None
-                    else:
-                        response = output_schema.model_validate_json(raw_response)
-                        error_message = None
-                except Exception as e:
-                    self.logger.error("Error parsing structured response: %s", e)
-                    error_message = str(e)
+            # The answer is either a model object or text that contains JSON. Only
+            # the caller's schema counts; the injected thinking is dropped.
+            try:
+                if raw_response is None:
                     response = None
-            else:
-                if not self.support_json_mode:
-                    raw_response = self._strip_text_from_json_response(raw_response)
-                error_message, response = self._parse_response(raw_response, parser)
+                    error_message = "The model refused the request"
+                elif isinstance(raw_response, BaseModel):
+                    response = raw_response
+                    if new_output_schema is not output_schema:
+                        response = output_schema.model_validate(
+                            raw_response.model_dump(by_alias=True, exclude={"thinking"})
+                        )
+                else:
+                    response = self._parse_structured(raw_response, output_schema)
+                    if new_output_schema is not output_schema and response.model_extra:
+                        response.model_extra.pop("thinking", None)
+            except Exception as e:
+                self.logger.error("Error parsing structured response: %s", e)
+                error_message = str(e)
+                response = None
 
             if response is None:
                 messages = (transcript or messages) + [
@@ -827,13 +936,7 @@ class LLMInterface:
             if extra_validation:
                 extra_error_message = extra_validation(response)
                 if extra_error_message:
-                    if isinstance(response, BaseModel):
-                        # the response was a pydantic object, so we need to dump it to a string
-                        raw_response = response.model_dump_json()
-                    elif not isinstance(raw_response, str):
-                        raise ValueError(
-                            "The response should be a string if the model does not support structured outputs."
-                        )
+                    raw_response = response.model_dump_json()
                     messages = (transcript or messages) + [
                         {"role": "assistant", "content": raw_response},
                         {
@@ -857,29 +960,11 @@ class LLMInterface:
             assert isinstance(response, BaseModel)
             debug_saver(formatted_prompt, kwargs, response)
 
-        if output_schema != new_output_schema and response is not None:
-            dump = response.model_dump()
-            dump.pop("thinking", None)  # Remove the thinking field from the response
-            response = output_schema.model_validate(dump)
-
         return response
 
     def _generate_hash(self, prompt: str) -> str:
         hash_object = hashlib.sha256(prompt.encode())
         return hash_object.hexdigest()
-
-    def _parse_response(
-        self, response: str, parser: MinimalPydanticOutputParser
-    ) -> Tuple[str, Dict[str, Any]]:
-        self.logger.info("Parsing JSON response: %s", response)
-        error_message = None
-        try:
-            response = parser.parse(response)
-        except Exception as e:
-            self.logger.error("Error parsing response: %s", e)
-            error_message = str(e)
-            response = None
-        return error_message, response
 
     @staticmethod
     def get_format_instructions(pydantic_object: Type[BaseModel]) -> str:
@@ -895,27 +980,5 @@ class LLMInterface:
 
         Returns:
             str: A string containing the format instructions.
-
-        Note:
-            This function is adapted from the LangChain framework.
-            Original source: https://github.com/langchain-ai/langchain
-            License: MIT (https://github.com/langchain-ai/langchain/blob/master/LICENSE)
         """
-        _PYDANTIC_FORMAT_INSTRUCTIONS = """The output should be formatted as a JSON instance that conforms to the JSON schema below.
-
-As an example, for the schema {{"properties": {{"foo": {{"title": "Foo", "description": "a list of strings", "type": "array", "items": {{"type": "string"}}}}}}, "required": ["foo"]}}
-the object {{"foo": ["bar", "baz"]}} is a well-formatted instance of the schema. The object {{"properties": {{"foo": ["bar", "baz"]}}}} is not well-formatted.
-
-Here is the output schema:
-```
-{schema}
-```
-"""
-        schema = pydantic_object.model_json_schema().copy()
-
-        schema.pop("title", None)
-        schema.pop("type", None)
-
-        schema_str = json.dumps(schema, ensure_ascii=False)
-
-        return _PYDANTIC_FORMAT_INSTRUCTIONS.format(schema=schema_str)
+        return get_format_instructions(pydantic_object)

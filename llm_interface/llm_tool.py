@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from textwrap import dedent
 from typing import Any, Callable, Dict, List, Literal, Optional, get_type_hints
 
+from .schema import supports_strict
+
 # typing.Union and (on 3.10+) the `X | None` shorthand both need to be
 # recognized as "optional" wrappers when building JSON schemas.
 _UNION_ORIGINS = (typing.Union,)
@@ -28,7 +30,7 @@ class Tool:
             "description": self.description,
             "parameters": self.parameters,
         }
-        if self.strict:
+        if self.strict and supports_strict(self.parameters):
             function["strict"] = True
         return {
             "type": "function",
@@ -76,7 +78,9 @@ def _type_to_json_schema(type_hint: Any) -> Dict[str, Any]:
             return schemas[0] if len(schemas) == 1 else {"anyOf": schemas}
         return {"type": "string"}
 
-    if type_hint == str:
+    if type_hint in (Any, object):
+        return {}  # no constraint
+    elif type_hint == str:
         return {"type": "string"}
     elif type_hint == int:
         return {"type": "integer"}
@@ -219,7 +223,8 @@ def create_tool(
         if param_name == "self":  # Skip self parameter for methods
             continue
 
-        param_schema = _type_to_json_schema(type_hints.get(param_name, Any))
+        # a parameter without a type hint is taken to be a string
+        param_schema = _type_to_json_schema(type_hints.get(param_name, str))
 
         # Add description if available
         if param_name in param_docs:

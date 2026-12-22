@@ -52,10 +52,4 @@ class OllamaWrapper(Client):
             return super().chat(*args, **kwargs)
         except TimeoutException as e:
             # Handle the timeout error
-            return {
-                "error": f"The request timed out: {e}",
-                "error_type": errors.TIMEOUT,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
+            return errors.error_response(f"The request timed out: {e}", errors.TIMEOUT)

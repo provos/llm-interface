@@ -4,8 +4,8 @@ from unittest.mock import MagicMock, patch
 import httpx
 from openai import RateLimitError
 
-from llm_interface import errors
-from llm_interface.llm_interface import LLMInterface
+from llm_interface import ProviderError, errors
+from llm_interface.llm_interface import MAX_RETRY_AFTER, LLMInterface
 from llm_interface.openai_responses import OpenAIResponsesWrapper
 
 
@@ -28,8 +28,10 @@ class TestResponsesWrapperRateLimit(unittest.TestCase):
 
 
 class FlakyClient:
-    def __init__(self, failures):
+    def __init__(self, failures, error_type=errors.RATE_LIMIT, **extra):
         self.failures = failures
+        self.error_type = error_type
+        self.extra = extra
         self.calls = 0
 
     def chat(self, messages, tools=None, **kwargs):
@@ -37,10 +39,11 @@ class FlakyClient:
         if self.calls <= self.failures:
             return {
                 "error": "Rate limited",
-                "error_type": errors.RATE_LIMIT,
+                "error_type": self.error_type,
                 "content": None,
                 "done": False,
                 "usage": None,
+                **self.extra,
             }
         return {
             "message": {"content": "ok"},
@@ -75,9 +78,38 @@ class TestInterfaceRetriesRateLimits(unittest.TestCase):
             retry_delay=1.0,
         )
         with patch("llm_interface.llm_interface.time.sleep"):
-            with self.assertRaises(Exception):
+            with self.assertRaises(ProviderError) as context:
                 llm.chat([{"role": "user", "content": "go"}])
+        self.assertEqual(context.exception.error_type, errors.RATE_LIMIT)
         self.assertEqual(client.calls, 3)
+
+    def _delays(self, client):
+        llm = LLMInterface(
+            model_name="m",
+            client=client,
+            use_cache=False,
+            max_retries=3,
+            retry_delay=1.0,
+        )
+        with patch("llm_interface.llm_interface.time.sleep") as sleep:
+            llm.chat([{"role": "user", "content": "go"}])
+        return [c.args[0] for c in sleep.call_args_list]
+
+    def test_server_errors_are_retried(self):
+        client = FlakyClient(failures=2, error_type=errors.SERVER)
+        self.assertEqual(self._delays(client), [1.0, 2.0])
+
+    def test_retry_after_replaces_the_default_delay_within_bounds(self):
+        for retry_after, expected in ((7.5, 7.5), (0, 1.0), (86400, MAX_RETRY_AFTER)):
+            with self.subTest(retry_after=retry_after):
+                client = FlakyClient(failures=1, retry_after=retry_after)
+                self.assertEqual(self._delays(client), [expected])
+
+    def test_rejected_requests_are_not_retried(self):
+        client = FlakyClient(failures=1, error_type=errors.REQUEST)
+        with self.assertRaises(ProviderError):
+            self._delays(client)
+        self.assertEqual(client.calls, 1)
 
 
 if __name__ == "__main__":
