@@ -1,5 +1,5 @@
 import unittest
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 from llm_interface.llm_tool import Tool, _type_to_json_schema, create_tool, tool
 
 
@@ -283,6 +283,37 @@ class TestLLMTool(unittest.TestCase):
             strict=True,
         )
         self.assertTrue(strict_tool.to_dict()["function"]["strict"])
+
+    def test_tool_with_open_ended_parameter_is_sent_non_strict(self):
+        def store(data: dict) -> str:
+            """Store data."""
+            return "ok"
+
+        self.assertNotIn("strict", create_tool(store).to_dict()["function"])
+
+    def test_any_is_unconstrained_and_not_strict(self):
+        for hint, schema in (
+            (Any, {}),
+            (Optional[Any], {}),
+            (list, {"type": "array", "items": {}}),
+            (List[Any], {"type": "array", "items": {}}),
+        ):
+            with self.subTest(hint=hint):
+
+                def store(data):
+                    """Store data.
+
+                    Args:
+                        data: What to store
+                    """
+
+                store.__annotations__["data"] = hint
+                function = create_tool(store).to_dict()["function"]
+                self.assertEqual(
+                    function["parameters"]["properties"]["data"],
+                    {**schema, "description": "What to store"},
+                )
+                self.assertNotIn("strict", function)
 
 
 if __name__ == "__main__":

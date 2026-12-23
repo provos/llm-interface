@@ -11,55 +11,225 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from ollama import ListResponse
 
 from . import errors
-from .utils import encode_image_to_base64
+from .errors import error_response, refusal_response
+from .schema import get_format_instructions, response_json_schema
+from .utils import (
+    OPENROUTER,
+    PROVIDER_ITEMS,
+    clean_api_key,
+    get_provider_items,
+    image_content,
+    mentions_json,
+    redact_api_key,
+    redact_failure,
+    tag_provider_items,
+    translate_tool_call,
+)
 
 # Base URL for OpenRouter API
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
+
+# errors can carry a whole response of the provider behind OpenRouter, or a web page
+MAX_ERROR_LENGTH = 1000
 
 
 def translate_tools_for_openrouter(
     messages: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     """
-    Translates the tools format for OpenRouter API.
-    In OpenRouter, the format is similar to OpenAI, so we can reuse the same logic.
+    Translates a conversation into OpenRouter's (OpenAI compatible) messages.
+    The input is not modified, and keys the API does not know are left out.
     """
-    messages = messages.copy()
-    for message in messages:
-        if "tool_calls" in message:
-            for tool_call in message["tool_calls"]:
-                if (
-                    "function" not in tool_call
-                    or "arguments" not in tool_call["function"]
-                ):
-                    continue
-                if isinstance(tool_call["function"]["arguments"], dict):
-                    tool_call["function"]["arguments"] = json.dumps(
-                        tool_call["function"]["arguments"]
-                    )
-        elif "images" in message and message["images"]:
-            content = [{"type": "text", "text": message.get("content", "")}]
-            images = message.pop("images")
-            for image in images:
-                content.append(
-                    {
-                        "type": "image_url",
-                        "image_url": "data:image/jpeg;base64,"
-                        + encode_image_to_base64(image),
-                    }
-                )
-            message["content"] = content
+    return [_translate_message(message) for message in messages]
 
-    return messages
+
+def _translate_message(message: Dict[str, Any]) -> Dict[str, Any]:
+    result = {
+        key: message[key]
+        for key in ("role", "content", "name", "tool_call_id")
+        if key in message
+    }
+
+    if message.get("images"):
+        result["content"] = image_content(message.get("content"), message["images"])
+
+    if message.get("tool_calls"):
+        result["tool_calls"] = [translate_tool_call(c) for c in message["tool_calls"]]
+        reasoning = get_provider_items(message, OPENROUTER)
+        if reasoning:
+            # providers verify these, so they go back exactly as received
+            result["reasoning_details"] = reasoning
+
+    return result
+
+
+def _is_claude(model: str) -> bool:
+    # "~anthropic/...-latest" are aliases for the newest model of a family
+    return model.startswith(("anthropic/", "~anthropic/"))
+
+
+def _add_system_text(messages: List[Dict[str, Any]], text: str) -> None:
+    """Appends to the system message of translated messages, adding one if needed."""
+    for message in messages:
+        if message.get("role") == "system":
+            content = message.get("content")
+            if isinstance(content, list):
+                message["content"] = content + [{"type": "text", "text": text}]
+            else:
+                message["content"] = f"{content}\n\n{text}" if content else text
+            return
+    messages.insert(0, {"role": "system", "content": text})
+
+
+def _as_dict(value: Any) -> Dict[str, Any]:
+    """Guards against parts of a response that do not have the documented shape."""
+    return value if isinstance(value, dict) else {}
+
+
+def _error_type_for_code(code: Any) -> str:
+    """The error type for an HTTP status, or for the ``code`` of an error that
+    arrived in the body of a successful response."""
+    try:
+        return errors.error_type_for_status(int(code))
+    except (TypeError, ValueError):
+        return errors.SERVER  # unknown failures on the provider's side
+
+
+def _describe_error(error: Any) -> str:
+    """The provider's own words from an ``error`` entry of a response."""
+    if not isinstance(error, dict):
+        return str(error or "unknown error")
+    text = str(error.get("message") or "unknown error")
+    raw = str(_as_dict(error.get("metadata")).get("raw") or "")
+    return f"{text} ({raw})" if raw else text
+
+
+def _provider_error(
+    error: Any,
+    code: Any,
+    message: str,
+    usage: Optional[Dict[str, int]] = None,
+    retry_after: Optional[float] = None,
+) -> Dict[str, Any]:
+    """The result for a failure that OpenRouter reports, either with an HTTP
+    status or in the body of a successful response."""
+    # what OpenRouter says happened is more precise than the status
+    kind = _as_dict(_as_dict(error).get("metadata")).get("error_type")
+    if kind == "refusal":
+        return refusal_response(_describe_error(error), usage)
+    if kind == "content_policy_violation":
+        return error_response(message, errors.CONTENT_FILTER, usage)
+    return error_response(message, _error_type_for_code(code), usage, retry_after)
+
+
+def _http_error(response: requests.Response) -> Dict[str, Any]:
+    try:
+        error = response.json()["error"]
+        detail = _describe_error(error)
+    except (ValueError, KeyError, TypeError):  # e.g. a gateway's HTML page
+        error = None
+        detail = response.text or response.reason
+
+    return _provider_error(
+        error,
+        response.status_code,
+        f"OpenRouter API error {response.status_code}: {detail}",
+        retry_after=errors.parse_retry_after(response.headers),
+    )
+
+
+def _parse_usage(usage: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    usage = _as_dict(usage)
+    prompt = _as_dict(usage.get("prompt_tokens_details"))
+    completion = _as_dict(usage.get("completion_tokens_details"))
+    return {
+        "prompt_tokens": usage.get("prompt_tokens") or 0,
+        "completion_tokens": usage.get("completion_tokens") or 0,
+        "total_tokens": usage.get("total_tokens") or 0,
+        "cached_tokens": prompt.get("cached_tokens") or 0,
+        "cache_creation_tokens": prompt.get("cache_write_tokens") or 0,
+        "reasoning_tokens": completion.get("reasoning_tokens") or 0,
+    }
+
+
+def _parse_response(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Turns the body of a successful response into the wrapper's result."""
+    usage = _parse_usage(data.get("usage"))
+    logging.info("OpenRouter usage: %s", usage)
+
+    choices = data.get("choices")
+    choice = _as_dict(choices[0] if isinstance(choices, list) and choices else None)
+    finish_reason = choice.get("finish_reason")
+
+    # a 200 can still carry a failure of the provider behind OpenRouter
+    error = data.get("error") or choice.get("error")
+    if error or finish_reason == "error":
+        return _provider_error(
+            error,
+            _as_dict(error).get("code"),
+            f"OpenRouter API error: {_describe_error(error)}",
+            usage,
+        )
+    if not choice:
+        return error_response(
+            "No response choices from OpenRouter", errors.SERVER, usage
+        )
+
+    message = _as_dict(choice.get("message"))
+    content = message.get("content") or ""
+    tool_calls = message.get("tool_calls") or []
+    if not (
+        isinstance(content, str)
+        and isinstance(tool_calls, list)
+        and all(
+            _as_dict(_as_dict(call).get("function")).get("name") for call in tool_calls
+        )
+    ):
+        return error_response(
+            "Malformed response from OpenRouter", errors.SERVER, usage
+        )
+
+    if message.get("refusal"):
+        return refusal_response(message["refusal"], usage)
+    if finish_reason == "length":
+        return error_response(
+            "Response exceeded the maximum length", errors.LENGTH, usage
+        )
+    if finish_reason == "content_filter":
+        return error_response("Response was filtered", errors.CONTENT_FILTER, usage)
+
+    if not tool_calls and not content.strip():
+        return error_response(
+            f"Empty response from OpenRouter (finish_reason: {finish_reason})",
+            errors.PROVIDER_SPECIFIC,
+            usage,
+        )
+
+    result: Dict[str, Any] = {"content": content}
+    if tool_calls:
+        logging.info("Received tool calls from OpenRouter: %s", tool_calls)
+        result["tool_calls"] = [
+            {
+                "id": call.get("id", ""),
+                "name": call["function"]["name"],
+                # providers send "" for a call without arguments
+                "arguments": call["function"].get("arguments") or "{}",
+            }
+            for call in tool_calls
+        ]
+        if message.get("reasoning_details"):
+            result[PROVIDER_ITEMS] = tag_provider_items(
+                OPENROUTER, message["reasoning_details"]
+            )
+    return {"message": result, "usage": usage, "done": not tool_calls}
 
 
 def convert_openrouter_models_to_ollama_response(
@@ -117,29 +287,35 @@ class OpenRouterWrapper:
     def __init__(
         self,
         api_key: str,
-        max_tokens: int = 4096,
+        max_tokens: int = 16384,
         site_url: str = None,
         site_name: str = None,
         timeout: float = 600.0,
+        effort: Optional[str] = None,
     ):
         """
         Initialize an OpenRouterWrapper client.
 
         Args:
             api_key (str): The OpenRouter API key
-            max_tokens (int, optional): Maximum number of tokens for responses. Defaults to 4096.
+            max_tokens (int, optional): Maximum number of tokens for responses. Defaults to 16384.
             site_url (str, optional): Site URL for rankings on openrouter.ai. Defaults to None.
             site_name (str, optional): Site name for rankings on openrouter.ai. Defaults to None.
             timeout (float, optional): Timeout in seconds for API requests. Defaults to 600.0.
+            effort (str, optional): Reasoning effort. Defaults to None, the model default.
         """
-        self.api_key = api_key
+        self.api_key = clean_api_key(api_key, "OpenRouter")
         self.max_tokens = max_tokens
         self.session = requests.Session()
         self.timeout = timeout
+        self.effort = effort
+        # (model, has tools, has response format) combinations that no provider
+        # serves when a temperature is requested
+        self._rejects_temperature: set = set()
 
         # Set up headers
         headers = {
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
 
@@ -147,7 +323,7 @@ class OpenRouterWrapper:
         if site_url:
             headers["HTTP-Referer"] = site_url
         if site_name:
-            headers["X-Title"] = site_name
+            headers["X-OpenRouter-Title"] = site_name
 
         self.session.headers.update(headers)
 
@@ -186,192 +362,132 @@ class OpenRouterWrapper:
         Args:
             messages (List[Dict[str, Any]]): List of message dictionaries with 'role' and 'content' keys.
             tools (Optional[List[Dict[str, Any]]], optional): List of tools available to the model.
-            **kwargs: Additional parameters for the API call.
+            **kwargs: Additional parameters for the API call: model, max_tokens,
+                options (temperature), format, response_schema and tool_choice.
 
         Returns:
             Dict[str, Any]: The response from OpenRouter API formatted to be compatible with Ollama.
         """
-        # Translate tools format if needed
-        messages = translate_tools_for_openrouter(messages)
+        request = self._build_request(messages, tools, kwargs)
+        model = request.get("model")
+        # providers differ in what they support together
+        features = (model, "tools" in request, "response_format" in request)
+        if features in self._rejects_temperature:
+            request.pop("temperature", None)
 
-        # Build request parameters
-        api_params = {
-            "messages": messages,
+        result, status = self._send(request)
+
+        # With require_parameters, a parameter that no provider of the model
+        # supports is a routing error. For current models that is temperature.
+        if status == 404 and "temperature" in request:
+            del request["temperature"]
+            result, _ = self._send(request)
+            if "error" not in result and features not in self._rejects_temperature:
+                self._rejects_temperature.add(features)
+                logging.warning(
+                    "%s does not accept a temperature; leaving it out from now on",
+                    model,
+                )
+
+        return redact_failure(result, self.api_key, MAX_ERROR_LENGTH)
+
+    def _build_request(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]],
+        kwargs: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        request: Dict[str, Any] = {
+            "messages": translate_tools_for_openrouter(messages),
             "max_tokens": kwargs.get("max_tokens", self.max_tokens),
+            # Only use providers that support all parameters we request
+            "provider": {"require_parameters": True},
         }
 
-        # Add model if provided
+        claude = _is_claude(kwargs.get("model", ""))
         if "model" in kwargs:
-            api_params["model"] = kwargs["model"]
+            request["model"] = kwargs["model"]
+            if claude:
+                # Anthropic only caches prompts when asked to
+                request["cache_control"] = {"type": "ephemeral"}
 
-        # Configure more specific provider preferences for tool calling
-        provider_prefs = {
-            "require_parameters": True,  # Only use providers that support all parameters we request
-        }
-
-        # If tools are provided, add them and set specific provider preferences
         if tools:
-            api_params["tools"] = tools
-            # Explicitly add tool-specific provider preferences
-            provider_prefs["data_collection"] = (
-                "allow"  # Ensure we don't restrict models needed for tool calling
-            )
-
-            # Add log of tools being used
+            request["tools"] = tools
+            if "tool_choice" in kwargs:
+                request["tool_choice"] = kwargs["tool_choice"]
             logging.info(
                 "Using tools: %s", [t.get("function", {}).get("name") for t in tools]
             )
 
-        # Handle temperature and other options
-        if "options" in kwargs:
-            if "temperature" in kwargs["options"]:
-                api_params["temperature"] = kwargs["options"]["temperature"]
+        if "temperature" in kwargs.get("options", {}):
+            request["temperature"] = kwargs["options"]["temperature"]
 
-        # Handle JSON format
-        if "format" in kwargs and kwargs["format"] == "json":
-            api_params["response_format"] = {"type": "json_object"}
+        if self.effort:
+            request["reasoning"] = {"effort": self.effort}
 
-        # Handle structured output (Pydantic schema)
-        if "response_schema" in kwargs:
-            schema = kwargs["response_schema"].model_json_schema()
+        if kwargs.get("response_schema"):
+            schema, strict = response_json_schema(kwargs["response_schema"])
+            if claude and not strict:
+                # Claude silently returns {} for open-ended fields of a schema, so
+                # describe it instead. The system message must not change between
+                # the rounds of a tool conversation, or the prompt cache is lost.
+                _add_system_text(
+                    request["messages"],
+                    get_format_instructions(kwargs["response_schema"]),
+                )
+            else:
+                request["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "structured_response",
+                        "strict": strict,
+                        "schema": schema,
+                    },
+                }
+        elif kwargs.get("format") == "json" and mentions_json(messages):
+            request["response_format"] = {"type": "json_object"}
 
-            # Explicitly set additionalProperties to false as required by OpenAI schema validation
-            schema["additionalProperties"] = False
+        return request
 
-            api_params["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "structured_response",
-                    "strict": True,
-                    "schema": schema,
-                },
-            }
-
-        # Set the provider preferences
-        api_params["provider"] = provider_prefs
-
-        logging.debug("OpenRouter API request: %s", json.dumps(api_params, indent=2))
-
-        # Initialize usage data with zeros
-        usage_data = {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        }
-
+    def _send(self, request: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[int]]:
+        """Returns the result and the HTTP status, None if there was no response."""
+        logging.debug("OpenRouter API request: %s", request)
         try:
-            # Make the API call
+            # the body is read here too, so this covers failures while reading it
             response = self.session.post(
                 f"{OPENROUTER_API_BASE}/chat/completions",
-                json=api_params,
+                json=request,
                 timeout=self.timeout,
             )
-
-            # Log the raw response for debugging
-            logging.debug("OpenRouter API response status: %s", response.status_code)
-            response_text = response.text
-            logging.debug("OpenRouter API response body: %s", response_text[:1000])
-
-            response.raise_for_status()
-            response_data = response.json()
-
-            # Extract usage information if available
-            if "usage" in response_data:
-                usage = response_data["usage"]
-                usage_data = {
-                    "prompt_tokens": usage.get("prompt_tokens", 0),
-                    "completion_tokens": usage.get("completion_tokens", 0),
-                    "total_tokens": usage.get("total_tokens", 0),
-                }
-
-                logging.info(
-                    "Usage details - Prompt tokens: %d, Completion tokens: %d, Total tokens: %d",
-                    usage_data["prompt_tokens"],
-                    usage_data["completion_tokens"],
-                    usage_data["total_tokens"],
-                )
-
-            # Format response to be compatible with Ollama/LLMInterface
-            if "choices" in response_data and len(response_data["choices"]) > 0:
-                choice = response_data["choices"][0]
-                content = None
-                tool_calls = None
-
-                if "message" in choice:
-                    content = choice["message"].get("content")
-                    tool_calls = choice["message"].get("tool_calls")
-                elif "delta" in choice:
-                    content = choice["delta"].get("content")
-                    tool_calls = choice["delta"].get("tool_calls")
-
-                return_message = {
-                    "message": {"content": content},
-                    "usage": usage_data,
-                }
-
-                # Add tool calls if present
-                if tool_calls:
-                    logging.info("Received tool calls from OpenRouter: %s", tool_calls)
-                    return_message["message"]["tool_calls"] = tool_calls
-
-                return return_message
-            else:
-                # Handle case where no choices are returned
-                logging.warning("No choices returned in OpenRouter response")
-                if "error" in response_data:
-                    error_detail = response_data.get("error", {})
-                    logging.error("OpenRouter API error: %s", error_detail)
-                    return {
-                        "error": f"OpenRouter API error: {error_detail}",
-                        "error_type": errors.PROVIDER_SPECIFIC,
-                        "message": {"content": ""},
-                        "usage": usage_data,
-                    }
-
-                return {
-                    "message": {"content": None},
-                    "error": "No response choices returned from OpenRouter",
-                    "error_type": errors.PROVIDER_SPECIFIC,
-                    "usage": usage_data,
-                }
-        except requests.exceptions.HTTPError as http_err:
-            # Handle HTTP errors (like 4xx, 5xx)
-            error_message = f"HTTP error occurred: {http_err}"
-            logging.error(error_message)
-            return {
-                "error": error_message,
-                "error_type": errors.HTTP,
-                "content": None,
-                "done": False,
-                "usage": usage_data,
-            }
-        except requests.exceptions.ConnectionError:
-            error_message = "Connection error: Failed to connect to OpenRouter API"
-            logging.error(error_message)
-            return {
-                "error": error_message,
-                "error_type": errors.CONNECTION,
-                "content": None,
-                "done": False,
-                "usage": usage_data,
-            }
-        except requests.exceptions.Timeout:
-            error_message = "Request timeout: OpenRouter API request timed out"
-            logging.error(error_message)
-            return {
-                "error": error_message,
-                "error_type": errors.TIMEOUT,
-                "content": None,
-                "done": False,
-                "usage": usage_data,
-            }
+        # a connect timeout is also a ConnectionError, so timeouts come first
+        except requests.exceptions.Timeout as e:
+            error = error_response(f"OpenRouter request timed out: {e}", errors.TIMEOUT)
+            return error, None
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ContentDecodingError,
+        ) as e:
+            error = error_response(
+                f"OpenRouter connection error: {e}", errors.CONNECTION
+            )
+            return error, None
         except requests.exceptions.RequestException as e:
-            error_message = f"OpenRouter API error: {str(e)}"
-            logging.error(error_message)
-            return {
-                "error": error_message,
-                "error_type": errors.PROVIDER_SPECIFIC,
-                "content": None,
-                "done": False,
-                "usage": usage_data,
-            }
+            error = error_response(f"OpenRouter request failed: {e}", errors.REQUEST)
+            return error, None
+
+        status = response.status_code
+        if logging.getLogger().isEnabledFor(logging.DEBUG):
+            body = redact_api_key(response.text, self.api_key)
+            logging.debug("OpenRouter API response %s: %s", status, body[:1000])
+        if not response.ok:
+            return _http_error(response), status
+
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            message = f"OpenRouter sent an undecodable response: {response.text}"
+            return error_response(message, errors.SERVER), status
+        return _parse_response(data), status

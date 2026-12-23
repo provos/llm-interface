@@ -1,355 +1,388 @@
-import unittest
+"""Chat Completions wrapper, driven through the real SDK over a fake transport."""
+
+import base64
+import json
 from datetime import datetime, timezone
-from unittest.mock import MagicMock, Mock, patch
+from typing import Generic, TypeVar
 
-from openai import ContentFilterFinishReasonError, LengthFinishReasonError
-from openai.pagination import SyncPage
-from openai.types import CompletionUsage, Model
+import httpx2
+import pytest
+from pydantic import BaseModel, create_model
 
-import llm_interface.errors as errors
+from llm_interface import errors
+from llm_interface.llm_interface import LLMInterface
+from llm_interface.llm_tool import create_tool
 from llm_interface.openai import OpenAIWrapper, translate_tools_for_openai
 
+T = TypeVar("T")
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+JPEG = b"\xff\xd8\xff" + b"\x00" * 8
+USAGE = {
+    "prompt_tokens": 10,
+    "completion_tokens": 20,
+    "total_tokens": 30,
+    "prompt_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 4},
+    "completion_tokens_details": {"reasoning_tokens": 7},
+}
+TOOLS = [{"type": "function", "function": {"name": "ping", "parameters": {}}}]
+HI = [{"role": "user", "content": "hi"}]
 
-class TestOpenAIWrapper(unittest.TestCase):
-    def setUp(self):
-        # Mock the OpenAI client
-        self.mock_client = Mock()
 
-        # Patch the OpenAI class to use the mock client
-        patcher = patch("llm_interface.openai.OpenAI", return_value=self.mock_client)
-        self.addCleanup(patcher.stop)
-        self.mock_openai = patcher.start()
+def use_transport(wrapper, handler):
+    # a copy keeps the settings of the wrapper's own client
+    wrapper.client = wrapper.client.copy(
+        http_client=httpx2.Client(transport=httpx2.MockTransport(handler))
+    )
+    return wrapper
 
-        self.api_key = "test_api_key"
-        self.openai_wrapper = OpenAIWrapper(api_key=self.api_key)
 
-    def test_chat_basic(self):
-        self.mock_client.chat.completions.create.return_value = Mock(
-            choices=[
-                Mock(
-                    message=Mock(
-                        content="Chat response content", tool_calls=[], done=True
-                    ),
-                    finish_reason="stop",
-                )
-            ],
-            usage=CompletionUsage(
-                completion_tokens=9, prompt_tokens=10, total_tokens=19
-            ),
-        )
+class FakeAPI:
+    """Answers requests from a queue: a dict is a 200 body, a tuple is
+    (status, error dict[, headers]), an exception is raised by the transport."""
 
-        messages = [{"role": "user", "content": "Hello, assistant!"}]
-        response = self.openai_wrapper.chat(messages=messages)
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.requests = []
+        self.last_headers = None
 
-        self.assertEqual(
-            response,
-            {
-                "message": {"content": "Chat response content"},
-                "usage": {
-                    "completion_tokens": 9,
-                    "prompt_tokens": 10,
-                    "total_tokens": 19,
-                },
-                "done": True,
-            },
-        )
-
-        self.mock_client.chat.completions.create.assert_called_once_with(
-            model="gpt-3.5-turbo", messages=messages, max_completion_tokens=4096
-        )
-
-    def test_chat_with_length_error(self):
-        self.mock_client.chat.completions.create.side_effect = LengthFinishReasonError(
-            completion=MagicMock()
-        )
-
-        messages = [{"role": "user", "content": "Test message"}]
-        response = self.openai_wrapper.chat(messages=messages)
-
-        self.assertEqual(
-            response,
-            {
-                "error": "Response exceeded the maximum allowed length.",
-                "error_type": errors.LENGTH,
-                "content": None,
-                "done": False,
-                "usage": None,
-            },
-        )
-
-    def test_chat_with_content_filter_error(self):
-        self.mock_client.chat.completions.create.side_effect = (
-            ContentFilterFinishReasonError()
-        )
-
-        messages = [{"role": "user", "content": "Test message"}]
-        response = self.openai_wrapper.chat(messages=messages)
-
-        self.assertEqual(
-            response,
-            {
-                "error": "Content was rejected by the content filter.",
-                "error_type": errors.CONTENT_FILTER,
-                "content": None,
-                "done": False,
-                "usage": None,
-            },
-        )
-
-    def test_chat_with_response_schema(self):
-        # Mock the beta chat completion with parsing
-        mock_parsed_content = {"parsed": "data"}
-        mock_message = MagicMock(parsed=mock_parsed_content, tool_calls=[], done=True)
-        # Configure __contains__ to allow 'in' checks
-        mock_message.__contains__.side_effect = lambda key: key in mock_message.__dict__
-
-        mock_response = Mock(
-            choices=[Mock(message=mock_message, finish_reason="stop")],
-            usage=CompletionUsage(
-                completion_tokens=9, prompt_tokens=10, total_tokens=19
-            ),
-        )
-        self.mock_client.chat.completions.parse.return_value = mock_response
-
-        messages = [{"role": "user", "content": "Test message"}]
-        response = self.openai_wrapper.chat(
-            messages=messages, response_schema="DummySchema"
-        )
-
-        self.assertEqual(
-            response,
-            {
-                "message": {"content": mock_parsed_content},
-                "usage": {
-                    "prompt_tokens": 10,
-                    "completion_tokens": 9,
-                    "total_tokens": 19,
-                },
-                "done": True,
-            },
-        )
-
-    def test_chat_with_options(self):
-        self.mock_client.chat.completions.create.return_value = Mock(
-            choices=[
-                Mock(
-                    message=Mock(
-                        content="Chat response with options", tool_calls=[], done=True
-                    ),
-                    finish_reason="stop",
-                )
-            ],
-            usage=CompletionUsage(
-                completion_tokens=9, prompt_tokens=10, total_tokens=19
-            ),
-        )
-
-        messages = [{"role": "user", "content": "Test message"}]
-        options = {"temperature": 0.7}
-        response = self.openai_wrapper.chat(messages=messages, options=options)
-
-        self.assertEqual(
-            response,
-            {
-                "message": {"content": "Chat response with options"},
-                "usage": {
-                    "prompt_tokens": 10,
-                    "completion_tokens": 9,
-                    "total_tokens": 19,
-                },
-                "done": True,
-            },
-        )
-
-    def test_chat_exception_propagation(self):
-        self.mock_client.chat.completions.create.side_effect = Exception(
-            "Test exception"
-        )
-
-        with self.assertRaises(Exception) as context:
-            self.openai_wrapper.chat(
-                messages=[{"role": "user", "content": "Test message"}]
+    def __call__(self, request):
+        self.last_headers = request.headers
+        self.requests.append(json.loads(request.content) if request.content else None)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, tuple):
+            status, error, *headers = reply
+            return httpx2.Response(
+                status, json={"error": error}, headers=headers[0] if headers else {}
             )
+        return httpx2.Response(200, json=reply)
 
-        self.assertEqual(str(context.exception), "Test exception")
+    def install(self, wrapper):
+        return use_transport(wrapper, self)
 
-    def test_list_models(self):
-        # Create mock model data
-        models_data = [
-            Model(id="gpt-4", created=1687882411, object="model", owned_by="openai"),
-            Model(
-                id="gpt-3.5-turbo",
-                created=1677610602,
-                object="model",
-                owned_by="openai",
-            ),
-        ]
-        mock_response = SyncPage[Model](data=models_data, object="list")
 
-        # Set up the mock return value
-        self.mock_client.models.list.return_value = mock_response
+def completion(content="hello", finish="stop", usage=USAGE, **message):
+    return {
+        "id": "c",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "m",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": finish,
+                "message": {"role": "assistant", "content": content, **message},
+            }
+        ],
+        "usage": usage,
+    }
 
-        # Call the list method
-        response = self.openai_wrapper.list()
 
-        print(response)
+def call(call_id, name, arguments="{}"):
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
 
-        # Verify the response format matches Ollama's format
-        self.assertIn("models", response)
-        self.assertEqual(len(response["models"]), 2)
 
-        # Verify first model data
-        model = response["models"][0]
-        self.assertEqual(model["model"], "gpt-4")
-        self.assertEqual(
-            model["modified_at"], datetime.fromtimestamp(1687882411, tz=timezone.utc)
-        )
-        self.assertEqual(model["digest"], "unknown")
-        self.assertEqual(model["size"], 0)
+def chat(*replies, messages=HI, wrapper_args=None, **kwargs):
+    api = FakeAPI(*replies)
+    wrapper = api.install(OpenAIWrapper(api_key="k", **(wrapper_args or {})))
+    return wrapper.chat(messages, **kwargs), api.requests
 
-        # Verify model details
-        self.assertEqual(model["details"]["family"], "openai")
-        self.assertEqual(model["details"]["families"], ["openai"])
-        self.assertEqual(model["details"]["parameter_size"], "unknown")
-        self.assertEqual(model["details"]["quantization_level"], "unknown")
 
-    def test_chat_tool_choice_forwarded(self):
-        self.mock_client.chat.completions.create.return_value = Mock(
-            choices=[
-                Mock(
-                    message=Mock(content="ok", tool_calls=[], done=True),
-                    finish_reason="stop",
-                )
+def test_request_and_response_shape():
+    response, requests = chat(
+        completion(), max_tokens=50, options={"temperature": 0.5}, tool_choice="none"
+    )
+    assert requests == [
+        {
+            "model": "gpt-6-luna",
+            "messages": HI,
+            "max_completion_tokens": 50,
+            "temperature": 0.5,
+            "tool_choice": "none",
+        }
+    ]
+    assert response == {
+        "message": {"content": "hello"},
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 20,
+            "total_tokens": 30,
+            "cached_tokens": 3,
+            "cache_creation_tokens": 4,
+            "reasoning_tokens": 7,
+        },
+        "done": True,
+    }
+
+
+def test_missing_usage_counts_as_zero():
+    response, _ = chat(completion(usage=None))
+    assert set(response["usage"].values()) == {0}
+
+
+@pytest.mark.parametrize(
+    "reply, error_type",
+    [
+        (completion("trunc", finish="length"), errors.LENGTH),
+        (completion(None, finish="content_filter"), errors.CONTENT_FILTER),
+        (completion(""), errors.PROVIDER_SPECIFIC),
+        ({**completion(), "choices": []}, errors.PROVIDER_SPECIFIC),
+    ],
+)
+def test_incomplete_answers_are_errors(reply, error_type):
+    response, _ = chat(reply)
+    assert response["error_type"] == error_type
+    assert response["content"] is None
+    assert response["usage"]["total_tokens"] == 30
+    assert "refusal" not in response
+
+
+def test_refusal():
+    response, _ = chat(completion(None, refusal="no"))
+    assert response["refusal"] == "no"
+    assert "error" not in response
+
+
+@pytest.mark.parametrize(
+    "reply, error_type",
+    [
+        (httpx2.ReadTimeout("slow"), errors.TIMEOUT),
+        (httpx2.ConnectError("down"), errors.CONNECTION),
+        ((429, {"message": "t"}, {"x-should-retry": "false"}), errors.REQUEST),
+        ((503, {"message": "t"}, {"x-should-retry": "false"}), errors.REQUEST),
+        ((429, {"message": "b", "type": "billing_not_active"}), errors.REQUEST),
+        ((429, {"message": "c", "code": "credit_balance_exhausted"}), errors.REQUEST),
+        (
+            (429, {"message": "u", "code": "organization_usage_limit_exceeded"}),
+            errors.REQUEST,
+        ),
+        (
+            (429, {"message": "s", "code": "project_spend_limit_exceeded"}),
+            errors.REQUEST,
+        ),
+        ((429, {"message": "q", "code": "insufficient_quota"}), errors.REQUEST),
+    ],
+)
+def test_api_errors(reply, error_type):
+    response, requests = chat(reply)
+    assert response["error_type"] == error_type
+    assert response["content"] is None and response["usage"] is None
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "headers, expected",
+    [
+        ({"retry-after": "7"}, 7.0),
+        ({"retry-after-ms": "1500", "retry-after": "2"}, 1.5),
+        ({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}, None),
+    ],
+)
+def test_retry_after(headers, expected):
+    response, _ = chat((429, {"message": "slow"}, headers))
+    assert response.get("retry_after") == expected
+
+
+def test_programming_errors_surface():
+    with pytest.raises(TypeError):
+        chat(completion(), tools=[{"type": object()}])
+
+
+BAD_BODIES = [
+    (b"<html>", "text/html"),
+    (b"{bad", "application/json"),
+    (b"\xff", "application/json"),
+    (b"null", "application/json"),
+    (b'{"error": {"message": "x"}}', "application/json"),
+]
+
+
+def raw_reply(wrapper, body, content_type):
+    def handler(request):
+        headers = {"content-type": content_type}
+        return httpx2.Response(200, content=body, headers=headers)
+
+    return use_transport(wrapper, handler)
+
+
+@pytest.mark.parametrize(
+    "body, content_type",
+    BAD_BODIES + [(b'{"choices": [{}]}', "application/json")],
+)
+def test_unreadable_200_body(body, content_type):
+    wrapper = raw_reply(OpenAIWrapper(api_key="k"), body, content_type)
+    assert wrapper.chat(HI)["error_type"] == errors.SERVER
+
+
+class Item(BaseModel):
+    x: int
+
+
+class Page(BaseModel, Generic[T]):
+    items: list[T]
+
+
+@pytest.mark.parametrize(
+    "model, name",
+    [
+        (Page[Item], "Page_Item_"),
+        (create_model("A" * 70, x=(int, ...)), "A" * 64),
+    ],
+)
+def test_schema_names_are_made_acceptable(model, name):
+    _, requests = chat(completion("{}"), response_schema=model)
+    assert requests[0]["response_format"]["json_schema"]["name"] == name
+
+
+class Flat(BaseModel):
+    file: str = ""
+    relevant: bool
+
+
+class Open(BaseModel):
+    values: dict[str, int]
+
+
+@pytest.mark.parametrize("model, strict", [(Flat, True), (Open, False)])
+def test_structured_output_is_json_text(model, strict):
+    response, requests = chat(completion('{"a": 1}'), response_schema=model)
+    schema = requests[0]["response_format"]["json_schema"]
+    assert schema["strict"] is strict
+    assert schema["name"] == model.__name__
+    assert response["message"]["content"] == '{"a": 1}'
+
+
+@pytest.mark.parametrize(
+    "messages, expected",
+    [
+        (HI, None),
+        ([{"role": "system", "content": "Answer in Json"}] + HI, "json_object"),
+        (HI + [{"role": "tool", "tool_call_id": "c", "content": "json"}], None),
+    ],
+)
+def test_json_mode_only_when_messages_mention_json(messages, expected):
+    _, requests = chat(completion(), messages=messages, format="json")
+    assert requests[0].get("response_format", {}).get("type") == expected
+
+
+def test_images_keep_tool_calls_and_tool_messages(tmp_path):
+    png, jpg = tmp_path / "a.jpg", tmp_path / "b.png"  # names lie, data decides
+    png.write_bytes(PNG)
+    jpg.write_bytes(JPEG)
+    messages = [
+        {"role": "user", "content": "look", "images": [str(png), str(jpg)]},
+        {"role": "assistant", "content": "", "tool_calls": [call("c1", "ping")]},
+        {"role": "tool", "tool_call_id": "c1", "name": "ping", "content": "pong"},
+    ]
+    _, requests = chat(completion(), messages=messages)
+    user, assistant, tool = requests[0]["messages"]
+    assert [p["type"] for p in user["content"]] == ["text", "image_url", "image_url"]
+    assert user["content"][1]["image_url"]["url"] == (
+        "data:image/png;base64," + base64.b64encode(PNG).decode()
+    )
+    assert user["content"][2]["image_url"]["url"].startswith("data:image/jpeg;")
+    assert assistant["tool_calls"] == [call("c1", "ping")]
+    assert tool == {"role": "tool", "tool_call_id": "c1", "content": "pong"}
+    assert messages[0]["content"] == "look"
+
+
+def test_tool_loop_with_parallel_calls_errors_and_plain_text_results():
+    def ping(n: int) -> str:
+        """Ping."""
+        if n == 2:
+            raise RuntimeError("broken")
+        return f"pong {n}"
+
+    api = FakeAPI(
+        completion(
+            None,
+            finish="tool_calls",
+            tool_calls=[
+                call("c1", "ping", '{"n": 1}'),
+                call("c2", "ping", '{"n": 2}'),
             ],
-            usage=CompletionUsage(completion_tokens=1, prompt_tokens=1, total_tokens=2),
-        )
+        ),
+        completion(
+            None, finish="tool_calls", tool_calls=[call("c3", "ping", '{"n": 3}')]
+        ),
+        completion("done"),
+    )
+    llm = LLMInterface(
+        model_name="m",
+        client=api.install(OpenAIWrapper(api_key="k")),
+        use_cache=False,
+    )
+    assert llm.chat(HI, tools=[create_tool(ping)], allow_json_mode=False) == "done"
 
-        self.openai_wrapper.chat(
-            messages=[{"role": "user", "content": "Hi"}], tool_choice="none"
-        )
-
-        call_kwargs = self.mock_client.chat.completions.create.call_args[1]
-        self.assertEqual(call_kwargs["tool_choice"], "none")
-
-    def test_chat_with_response_schema_uses_non_beta_parse(self):
-        mock_parsed_content = {"parsed": "data"}
-        mock_message = MagicMock(parsed=mock_parsed_content, tool_calls=[], done=True)
-        mock_message.__contains__.side_effect = lambda key: key in mock_message.__dict__
-
-        mock_response = Mock(
-            choices=[Mock(message=mock_message, finish_reason="stop")],
-            usage=CompletionUsage(
-                completion_tokens=9, prompt_tokens=10, total_tokens=19
-            ),
-        )
-        self.mock_client.chat.completions.parse.return_value = mock_response
-
-        messages = [{"role": "user", "content": "Test message"}]
-        self.openai_wrapper.chat(messages=messages, response_schema="DummySchema")
-
-        self.mock_client.chat.completions.parse.assert_called_once()
-        # The deprecated beta namespace must not be used.
-        self.mock_client.beta.chat.completions.parse.assert_not_called()
+    sent = api.requests[-1]["messages"]
+    assert [m["role"] for m in sent] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "assistant",
+        "tool",
+    ]
+    assert [c["id"] for c in sent[1]["tool_calls"]] == ["c1", "c2"]
+    assert sent[2]["content"] == "pong 1"
+    assert sent[3]["content"].startswith("Error:")
+    assert sent[3].keys() == {"role", "tool_call_id", "content"}
+    assert sent[5]["tool_call_id"] == "c3"
 
 
-class TestTranslateToolsForOpenAI(unittest.TestCase):
-    """Tests for translate_tools_for_openai's message normalization."""
-
-    def test_does_not_mutate_caller_messages(self):
-        original_messages = [
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "f", "arguments": {"a": 1}},
-                    }
-                ],
-            }
-        ]
-        snapshot = [
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "f", "arguments": {"a": 1}},
-                    }
-                ],
-            }
-        ]
-
-        translated = translate_tools_for_openai(original_messages)
-
-        # The caller's messages (and nested dicts) must be untouched.
-        self.assertEqual(original_messages, snapshot)
-        self.assertIsInstance(
-            original_messages[0]["tool_calls"][0]["function"]["arguments"], dict
-        )
-        # The translated copy has the arguments stringified.
-        self.assertIsInstance(
-            translated[0]["tool_calls"][0]["function"]["arguments"], str
-        )
-
-    def test_stringifies_arguments_for_every_tool_call_in_one_message(self):
-        messages = [
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "f", "arguments": {"a": 1}},
-                    },
-                    {
-                        "id": "call_2",
-                        "type": "function",
-                        "function": {"name": "g", "arguments": {"b": 2}},
-                    },
-                ],
-            }
-        ]
-        translated = translate_tools_for_openai(messages)
-        self.assertEqual(len(translated[0]["tool_calls"]), 2)
-        for tool_call in translated[0]["tool_calls"]:
-            self.assertIsInstance(tool_call["function"]["arguments"], str)
-
-    def test_strips_unsupported_tool_message_keys(self):
-        messages = [
-            {
-                "role": "tool",
-                "name": "f",
-                "tool_call_id": "call_1",
-                "content": "result",
-                "is_error": True,
-            }
-        ]
-        translated = translate_tools_for_openai(messages)
-        self.assertEqual(len(translated), 1)
-        self.assertNotIn("name", translated[0])
-        self.assertNotIn("is_error", translated[0])
-        self.assertEqual(translated[0]["role"], "tool")
-        self.assertEqual(translated[0]["tool_call_id"], "call_1")
-        self.assertEqual(translated[0]["content"], "result")
-
-    def test_plain_messages_pass_through(self):
-        messages = [{"role": "user", "content": "Hello"}]
-        translated = translate_tools_for_openai(messages)
-        self.assertEqual(translated, messages)
+def test_foreign_state_and_unknown_keys_are_not_sent():
+    messages = [
+        {
+            "role": "assistant",
+            "content": "x",
+            "provider_items": {"provider": "anthropic", "items": []},
+            "thinking": "secret",
+        }
+    ]
+    assert translate_tools_for_openai(messages) == [
+        {"role": "assistant", "content": "x"}
+    ]
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_dict_arguments_are_stringified_without_mutating_the_caller():
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [call("c1", "f", {"a": 1}), call("c2", "g", {"b": 2})],
+        }
+    ]
+    translated = translate_tools_for_openai(messages)
+    assert [c["function"]["arguments"] for c in translated[0]["tool_calls"]] == [
+        '{"a": 1}',
+        '{"b": 2}',
+    ]
+    assert messages[0]["tool_calls"][0]["function"]["arguments"] == {"a": 1}
 
 
-class TestToolMessageValidation(unittest.TestCase):
-    def test_missing_tool_call_id_fails_fast(self):
-        from llm_interface.openai import translate_tools_for_openai
+def test_tool_message_without_call_id_fails_fast():
+    with pytest.raises(ValueError):
+        translate_tools_for_openai([{"role": "tool", "content": "x"}])
 
-        with self.assertRaises(ValueError):
-            translate_tools_for_openai([{"role": "tool", "content": "x"}])
+
+def test_list_models():
+    model = {"id": "gpt-6", "created": 1687882411, "object": "model", "owned_by": "o"}
+    api = FakeAPI({"object": "list", "data": [model]})
+    listed = api.install(OpenAIWrapper(api_key="k")).list()["models"]
+    assert [m["model"] for m in listed] == ["gpt-6"]
+    assert listed[0]["modified_at"] == datetime.fromtimestamp(
+        1687882411, tz=timezone.utc
+    )
+    assert listed[0]["details"]["family"] == "openai"
+
+
+def test_message_name_is_kept_and_blank_answers_are_empty():
+    named = [{"role": "user", "content": "hi", "name": "ann"}]
+    response, requests = chat(completion(" \n"), messages=named)
+    assert requests[0]["messages"] == named
+    assert response["error_type"] == errors.PROVIDER_SPECIFIC

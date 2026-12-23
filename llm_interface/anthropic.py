@@ -13,15 +13,46 @@
 # limitations under the License.
 import json
 import logging
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set
 
-import requests
-from anthropic import Anthropic, APIConnectionError, APIError, APITimeoutError
+import httpx2
+from anthropic import (
+    Anthropic,
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    transform_schema,
+)
 from ollama import ListResponse
 
 from . import errors
-from .utils import encode_image_to_base64
+from .errors import error_response, refusal_response
+from .schema import get_format_instructions, response_json_schema
+from .utils import (
+    ANTHROPIC,
+    PROVIDER_ITEMS,
+    clean_api_key,
+    encode_image_to_base64,
+    get_provider_items,
+    image_media_type,
+    redact_api_key,
+    tag_provider_items,
+    warn_temperature_ignored,
+)
+
+# `error.type` decides before the HTTP status does: an error in the middle of a
+# stream arrives with status 200
+_ERROR_TYPES = {
+    "rate_limit_error": errors.RATE_LIMIT,
+    "overloaded_error": errors.SERVER,
+    "api_error": errors.SERVER,
+    "timeout_error": errors.TIMEOUT,
+}
+# these look like rate limits but do not clear by waiting
+_SPEND_LIMITS = ("enforced_spend_limit_reached", "contract_spend_limit_reached")
+
+# Claude 5.5 and earlier reject requests with more strict tools than this
+_MAX_STRICT_TOOLS = 20
 
 
 def translate_tools_for_anthropic(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -35,31 +66,25 @@ def translate_tools_for_anthropic(tools: List[Dict[str, Any]]) -> List[Dict[str,
         List[Dict[str, Any]]: Translated tools ready for Anthropic API consumption.
     """
     anthropic_tools = []
+    num_strict = sum(bool(tool["function"].get("strict")) for tool in tools)
 
     for tool in tools:
-        # Extract the function from the tool
         function = tool["function"]
-
-        # Assuming Tool objects have keys 'name', 'description', and 'parameters' which is a dict
-        input_schema = {
-            "type": "object",
-            "properties": function["parameters"]["properties"],
-            "required": function["parameters"]["required"],
-        }
-        translated_tool = {
-            "name": function["name"],
-            "description": function["description"],
-            "input_schema": input_schema,
-        }
-
-        # Strict tool use: mirror OpenAI's `strict` flag onto Anthropic's schema.
-        # Anthropic expects `strict` alongside the tool definition and
-        # `additionalProperties: False` inside the input_schema itself.
-        if function.get("strict"):
-            translated_tool["strict"] = True
-            input_schema["additionalProperties"] = False
-
-        anthropic_tools.append(translated_tool)
+        input_schema = function["parameters"]
+        strict = {}
+        if function.get("strict") and num_strict <= _MAX_STRICT_TOOLS:
+            strict = {"strict": True}
+            # closes every object and moves keywords that strict mode rejects
+            # into the descriptions
+            input_schema = transform_schema(input_schema)
+        anthropic_tools.append(
+            {
+                "name": function["name"],
+                "description": function["description"],
+                "input_schema": input_schema,
+                **strict,
+            }
+        )
 
     return anthropic_tools
 
@@ -72,7 +97,9 @@ def translate_messages_for_anthropic(
 
     An assistant message carrying N tool_calls becomes ONE assistant message
     whose content is an optional text block (only when the message has
-    non-empty content) followed by N `tool_use` blocks. Consecutive `tool` role
+    non-empty content) followed by N `tool_use` blocks. When the message still
+    carries the content blocks that Claude answered with (thinking included),
+    those are replayed verbatim instead. Consecutive `tool` role
     messages are merged into a single `user` message containing one
     `tool_result` block per call - Anthropic requires every tool_result for a
     turn to be returned together. Plain user/assistant/system-free
@@ -91,25 +118,30 @@ def translate_messages_for_anthropic(
     current_tool_result_group: Optional[List[Dict[str, Any]]] = None
 
     for msg in messages:
-        if "images" in msg and msg["images"]:
-            content = [{"type": "text", "text": msg["content"]}]
-            for image in msg["images"]:
-                content.append(
+        if msg["role"] == "user":
+            content: Any = msg["content"]
+            if msg.get("images"):
+                content = [{"type": "text", "text": content}] if content else []
+                content.extend(
                     {
                         "type": "image",
                         "source": {
                             "type": "base64",
                             "data": encode_image_to_base64(image),
-                            "media_type": "image/jpeg",
+                            "media_type": image_media_type(image),
                         },
                     }
+                    for image in msg["images"]
                 )
             translated_messages.append({"role": "user", "content": content})
             current_tool_result_group = None
 
-        elif msg["role"] == "user":
-            # Regular user messages pass through unchanged
-            translated_messages.append({"role": "user", "content": msg["content"]})
+        elif msg["role"] == "assistant" and (
+            items := get_provider_items(msg, ANTHROPIC)
+        ):
+            # Claude's own blocks go back exactly as they came: the API rejects
+            # edited thinking.
+            translated_messages.append({"role": "assistant", "content": items})
             current_tool_result_group = None
 
         elif msg["role"] == "assistant" and msg.get("tool_calls"):
@@ -167,7 +199,7 @@ def translate_messages_for_anthropic(
 
         elif msg["role"] == "assistant":
             # Assistant messages with plain string content pass through.
-            translated_messages.append(msg)
+            translated_messages.append({"role": "assistant", "content": msg["content"]})
             current_tool_result_group = None
         else:
             raise ValueError(f"Unknown message role: {msg['role']}")
@@ -175,28 +207,21 @@ def translate_messages_for_anthropic(
     return translated_messages
 
 
-def convert_anthropic_models_to_ollama_response(
-    models_data: Dict[str, Any],
-) -> ListResponse:
+def convert_anthropic_models_to_ollama_response(models: Iterable[Any]) -> ListResponse:
     """
-    Converts Anthropic model list API response to Ollama format.
+    Converts Anthropic models to Ollama format.
 
     Args:
-        models_data: The response from Anthropic's models API endpoint.
+        models: The `ModelInfo` objects from Anthropic's models API.
 
     Returns:
         An instance of ollama's ListResponse.
     """
     ollama_models = []
-    for model_data in models_data["data"]:
-        # Convert creation time from ISO format to datetime
-        created_at = datetime.fromisoformat(
-            model_data["created_at"].replace("Z", "+00:00")
-        )
-
+    for model_info in models:
         model = {
-            "model": model_data["id"],
-            "modified_at": created_at,
+            "model": model_info.id,
+            "modified_at": model_info.created_at,
             "digest": "unknown",
             "size": 0,
             "details": {
@@ -206,7 +231,7 @@ def convert_anthropic_models_to_ollama_response(
                 "families": ["claude"],
                 "parameter_size": "unknown",
                 "quantization_level": "unknown",
-                "display_name": model_data["display_name"],
+                "display_name": model_info.display_name,
             },
         }
         ollama_models.append(ListResponse.Model(**model))
@@ -214,30 +239,42 @@ def convert_anthropic_models_to_ollama_response(
     return ListResponse(models=ollama_models)
 
 
-def _usage_int(value: Any) -> int:
-    """Usage counters that the SDK may leave unset (or that tests mock) become 0."""
-    return value if isinstance(value, int) else 0
+def _usage_info(usage: Any) -> Dict[str, int]:
+    """Token counts in our format; counts that the API leaves out become 0."""
+    prompt_tokens = usage.input_tokens or 0
+    completion_tokens = usage.output_tokens or 0
+    details = usage.output_tokens_details
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "cached_tokens": usage.cache_read_input_tokens or 0,
+        "cache_creation_tokens": usage.cache_creation_input_tokens or 0,
+        "reasoning_tokens": (details.thinking_tokens or 0) if details else 0,
+    }
 
 
-def _estimate_thinking_tokens(response: Any) -> int:
-    """Thinking tokens are billed as output but the API does not count them
-    separately. When the response carries thinking blocks, estimate them as the
-    output tokens that the visible text and tool-call blocks do not account for."""
-    blocks = list(getattr(response, "content", None) or [])
-    if not any(getattr(block, "type", None) == "thinking" for block in blocks):
-        return 0
-    visible_chars = 0
-    for block in blocks:
-        block_type = getattr(block, "type", None)
-        if block_type == "text":
-            visible_chars += len(getattr(block, "text", "") or "")
-        elif block_type == "tool_use":
-            try:
-                visible_chars += len(json.dumps(getattr(block, "input", None)))
-            except (TypeError, ValueError):
-                pass
-    output_tokens = _usage_int(getattr(response.usage, "output_tokens", 0))
-    return max(0, output_tokens - visible_chars // 4)
+def _status_error_type(e: APIStatusError) -> str:
+    should_retry = e.response.headers.get("x-should-retry")
+    if e.error_code in _SPEND_LIMITS or should_retry == "false":
+        return errors.REQUEST
+
+    status = e.status_code
+    if e.type == "invalid_request_error" and not 400 <= status < 500:
+        status = 400  # in the middle of a stream it is 200
+    error_type = _ERROR_TYPES.get(e.type) or errors.error_type_for_status(status)
+    if error_type == errors.REQUEST and should_retry == "true":
+        return errors.SERVER
+    return error_type
+
+
+def _status_error(e: APIStatusError, api_key: str) -> Dict[str, Any]:
+    """The error dict for an error that the API reported."""
+    return error_response(
+        redact_api_key(f"Anthropic API error: {e}", api_key),
+        _status_error_type(e),
+        retry_after=errors.parse_retry_after(e.response.headers),
+    )
 
 
 class AnthropicWrapper:
@@ -260,23 +297,23 @@ class AnthropicWrapper:
                 top-level `cache_control={"type": "ephemeral"}`, which auto-caches
                 the last cacheable block - useful for a growing tool-call
                 transcript.
-            thinking (Optional[Dict[str, Any]]): Extended thinking configuration,
-                e.g. {"type": "adaptive"}. When set, `temperature` is never sent
-                (current models reject it together with thinking) and
-                `budget_tokens` is never used.
+            thinking (Optional[Dict[str, Any]]): Thinking configuration, e.g.
+                {"type": "adaptive"}. Sent as it is.
             effort (Optional[str]): One of low|medium|high|xhigh|max. Forwarded as
                 `output_config.effort`.
         """
-        self.client = Anthropic(api_key=api_key, timeout=timeout)
-        self.api_key = api_key
+        api_key = clean_api_key(api_key, "Anthropic")
+        # LLMInterface does the retrying
+        self.client = Anthropic(api_key=api_key, timeout=timeout, max_retries=0)
         self.max_tokens = max_tokens
         self.prompt_caching = prompt_caching
         self.thinking = thinking
         self.effort = effort
+        self._temperature_warned: Set[str] = set()  # model names
 
     def chat(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]] = None,
         **kwargs,
     ) -> Dict[str, Any]:
@@ -289,218 +326,170 @@ class AnthropicWrapper:
             **kwargs: Additional arguments, including:
                 - model (str): The Anthropic model to use.
                 - max_tokens (int): Overrides the instance's max_tokens.
-                - options (dict): May contain "temperature".
-                - response_schema (Type[BaseModel]): When provided, it is passed as
-                  `output_format` so the streamed final message carries a validated
-                  `parsed_output`.
+                - options (dict): A "temperature" in it is ignored, because the
+                  API no longer accepts one.
+                - response_schema (Type[BaseModel]): The answer is JSON text for
+                  this model. The API enforces the schema when it can express it;
+                  otherwise the system prompt describes it.
                 - tool_choice (str | dict): "none" -> {"type": "none"},
                   "auto" -> {"type": "auto"}, or a dict passed through as-is.
 
         Returns:
             A dictionary containing the Anthropic response formatted to match Ollama's expected output.
         """
-        # Extract the system message from the messages and prepare it as a separate argument
-        system_message = next(
-            (msg["content"] for msg in messages if msg["role"] == "system"), None
-        )
-
-        # Filter out the system message to prevent duplication if it's not needed in the messages parameter
-        filtered_messages = [msg for msg in messages if msg["role"] != "system"]
-
-        # Always translate: this normalizes tool_calls/tool-result/image
-        # messages into Anthropic's format, and is a no-op for a plain
-        # user/assistant conversation.
-        filtered_messages = translate_messages_for_anthropic(filtered_messages)
-
-        # Common parameters
+        model = kwargs.get("model", "claude-opus-5-6")
         params: Dict[str, Any] = {
             "max_tokens": kwargs.get("max_tokens", self.max_tokens),
-            "messages": filtered_messages,
-            "model": kwargs.get("model", "claude-3-5-sonnet-20240620"),
+            "messages": translate_messages_for_anthropic(
+                [msg for msg in messages if msg["role"] != "system"]
+            ),
+            "model": model,
         }
+        system = next(
+            (msg["content"] for msg in messages if msg["role"] == "system"), ""
+        )
 
-        # Only include system parameter if it has a value
-        if system_message is not None:
-            params["system"] = system_message
-
-        # Extended thinking / effort.
-        if self.thinking is not None:
-            params["thinking"] = self.thinking
+        output_config: Dict[str, Any] = {}
         if self.effort is not None:
-            params["output_config"] = {"effort": self.effort}
-
-        # Conditionally add temperature if it exists in kwargs. Current models
-        # reject `temperature` when adaptive thinking is configured, so only
-        # send it when the caller explicitly asked for it AND thinking is off.
-        if (
-            self.thinking is None
-            and "options" in kwargs
-            and "temperature" in kwargs["options"]
-        ):
-            params["temperature"] = kwargs["options"]["temperature"]
-
-        if tools:
-            # Translate tools into Anthropic format
-            anthropic_tools = translate_tools_for_anthropic(tools)
-            params["tools"] = anthropic_tools
-
-        # tool_choice: "none"/"auto" strings map to Anthropic's dict form; a
-        # dict is passed through untouched.
-        tool_choice = kwargs.get("tool_choice")
-        if tool_choice == "none":
-            params["tool_choice"] = {"type": "none"}
-        elif tool_choice == "auto":
-            params["tool_choice"] = {"type": "auto"}
-        elif isinstance(tool_choice, dict):
-            params["tool_choice"] = tool_choice
+            output_config["effort"] = self.effort
 
         response_schema = kwargs.get("response_schema")
-
-        # Every request streams: `messages.stream` accepts `output_format`
-        # (structured output, validated into `parsed_output`) together with
-        # `cache_control`, and streaming avoids the SDK's timeout guard on
-        # large `max_tokens` values.
         if response_schema is not None:
-            params["output_format"] = response_schema
+            # The strict schema requires every property; Claude may silently
+            # skip the others.
+            schema, strict = response_json_schema(response_schema)
+            if strict:
+                output_config["format"] = {
+                    "type": "json_schema",
+                    "schema": transform_schema(schema),
+                }
+            else:
+                # The API would silently return {} for open-ended fields. The
+                # system prompt must not change between the rounds of a
+                # conversation, so this is there even while tools are called.
+                instructions = get_format_instructions(response_schema)
+                system = f"{system}\n\n{instructions}" if system else instructions
+
+        if system and system.strip():  # the API rejects a blank one
+            params["system"] = system
+        if output_config:
+            params["output_config"] = output_config
+        if self.thinking is not None:
+            params["thinking"] = self.thinking
         if self.prompt_caching:
             # Auto-caches the last cacheable block - what a growing
             # tool-call transcript wants.
             params["cache_control"] = {"type": "ephemeral"}
 
+        temperature = (kwargs.get("options") or {}).get("temperature")
+        if temperature is not None:
+            warn_temperature_ignored(model, self._temperature_warned)
+
+        if tools:
+            params["tools"] = translate_tools_for_anthropic(tools)
+
+        # tool_choice: "none"/"auto" strings map to Anthropic's dict form; a
+        # dict is passed through untouched.
+        tool_choice = kwargs.get("tool_choice")
+        if tool_choice in ("none", "auto"):
+            params["tool_choice"] = {"type": tool_choice}
+        elif isinstance(tool_choice, dict):
+            params["tool_choice"] = tool_choice
+
+        # Every request streams, which avoids the SDK's timeout guard on large
+        # `max_tokens` values.
         try:
             with self.client.messages.stream(**params) as stream:
-                response = stream.get_final_message()
+                try:
+                    response = stream.get_final_message()
+                except ValueError as e:
+                    return error_response(
+                        f"Anthropic response could not be parsed: {e}",
+                        errors.PROVIDER_SPECIFIC,
+                    )
+                except AssertionError:  # the SDK's check that a message arrived
+                    response = None
+        except (APITimeoutError, httpx2.TimeoutException) as e:
+            return error_response(f"Anthropic API timeout: {e}", errors.TIMEOUT)
+        except (APIConnectionError, httpx2.TransportError) as e:
+            return error_response(
+                f"Anthropic API connection error: {e}", errors.CONNECTION
+            )
+        except APIStatusError as e:
+            return _status_error(e, self.client.api_key)
 
-            # Extract usage information
-            usage = response.usage
-            usage_info = {
-                "prompt_tokens": usage.input_tokens,
-                "completion_tokens": usage.output_tokens,
-                "cached_tokens": usage.cache_read_input_tokens or 0,
-                "cache_creation_tokens": _usage_int(
-                    getattr(usage, "cache_creation_input_tokens", 0)
-                ),
-                "total_tokens": usage.input_tokens + usage.output_tokens,
-                "reasoning_tokens": _estimate_thinking_tokens(response),
-            }
+        if response is None or response.stop_reason is None:
+            return error_response(
+                "Anthropic API connection error: the stream ended early",
+                errors.CONNECTION,
+            )
+        return self._convert_response(response, response_schema is not None)
 
-            if response.stop_reason == "refusal":
-                stop_details = response.stop_details
-                explanation = (
-                    stop_details.explanation if stop_details is not None else None
-                )
-                return {
-                    "refusal": explanation or "refused",
-                    "content": None,
-                    "done": False,
-                }
+    @staticmethod
+    def _convert_response(response: Any, structured: bool) -> Dict[str, Any]:
+        """Convert a complete message to the format that LLMInterface expects.
 
-            if response.stop_reason == "max_tokens":
-                return {
-                    "error": "Response exceeded the maximum allowed length.",
-                    "error_type": errors.LENGTH,
-                    "content": None,
-                    "done": False,
-                    "usage": None,
-                }
+        ``stop_reason`` comes first: unless it is one of the good ones, the
+        content may be cut short and its tool calls must not run.
+        """
+        usage = _usage_info(response.usage)
+        stop_reason = response.stop_reason
 
-            # Handle tool calls if present. This shape is returned whether or
-            # not `response_schema` was requested (parsed_output is unused
-            # here and stays None on the response in that case).
-            tool_use_blocks = [
-                block for block in response.content if block.type == "tool_use"
-            ]
-            if tool_use_blocks:
-                return {
-                    "message": {
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": tool_block.id,
-                                "name": tool_block.name,
-                                "arguments": tool_block.input,  # Anthropic uses 'input' instead of 'arguments'
-                            }
-                            for tool_block in tool_use_blocks
-                        ],
-                    },
-                    "usage": usage_info,
-                    "done": response.stop_reason == "end_turn",
-                }
-
-            if response_schema is not None:
-                # `output_format` makes the final message a ParsedMessage with
-                # `parsed_output`; `generate_pydantic` accepts a BaseModel here.
-                return {
-                    "message": {"content": getattr(response, "parsed_output", None)},
-                    "usage": usage_info,
-                    "done": response.stop_reason == "end_turn",
-                }
-
-            # Extract content blocks as text and simulate Ollama-like response
-            content = "".join(
-                block.text for block in response.content if block.type == "text"
+        if stop_reason == "refusal":
+            details = response.stop_details
+            explanation = details.explanation if details else None
+            return refusal_response(explanation or "refused", usage)
+        if stop_reason in ("max_tokens", "model_context_window_exceeded"):
+            return error_response(
+                f"Response exceeded the maximum allowed length ({stop_reason}).",
+                errors.LENGTH,
+                usage,
+            )
+        if stop_reason not in ("end_turn", "stop_sequence", "tool_use"):
+            return error_response(
+                f"Response is not usable ({stop_reason}).",
+                errors.PROVIDER_SPECIFIC,
+                usage,
             )
 
+        texts = [block.text for block in response.content if block.type == "text"]
+        tool_calls = [
+            {
+                "id": block.id,
+                "name": block.name,
+                "arguments": block.input,  # Anthropic uses 'input' instead of 'arguments'
+            }
+            for block in response.content
+            if block.type == "tool_use"
+        ]
+        if stop_reason == "tool_use" and tool_calls:
+            # verbatim, except that the API does not take back empty text blocks
+            items = [
+                block.to_dict()
+                for block in response.content
+                if block.type != "text" or block.text
+            ]
             return {
-                "message": {"content": content},
-                "usage": usage_info,
-                "done": response.stop_reason == "end_turn",
+                "message": {
+                    "content": "".join(texts),
+                    "tool_calls": tool_calls,
+                    PROVIDER_ITEMS: tag_provider_items(ANTHROPIC, items),
+                },
+                "usage": usage,
+                "done": False,
             }
 
-        except APITimeoutError as e:
-            error_message = f"Anthropic API timeout: {str(e)}"
-            logging.error(error_message)
-            return {
-                "error": error_message,
-                "error_type": errors.TIMEOUT,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
-        except APIConnectionError as e:
-            error_message = f"Anthropic API connection error: {str(e)}"
-            logging.error(error_message)
-            return {
-                "error": error_message,
-                "error_type": errors.CONNECTION,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
-        except APIError as e:
-            error_message = f"Anthropic API error: {str(e)}"
-            logging.error(error_message)
-            return {
-                "error": error_message,
-                "error_type": errors.PROVIDER_SPECIFIC,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
-        except Exception as e:
-            # The streaming accumulator validates structured output as blocks
-            # complete and raises a pydantic ValidationError when a text block
-            # is empty or truncated (for example when thinking exhausted
-            # max_tokens). Surface it as a model error so generate_pydantic
-            # can retry instead of crashing the caller.
-            error_message = f"Anthropic response could not be parsed: {str(e)}"
-            logging.error(error_message)
-            return {
-                "error": error_message,
-                "error_type": errors.PROVIDER_SPECIFIC,
-                "content": None,
-                "done": False,
-                "usage": None,
-            }
+        # structured output is in the last text block
+        content = "".join(texts[-1:] if structured else texts)
+        if not content.strip():
+            return error_response("Response is empty.", errors.PROVIDER_SPECIFIC, usage)
+        return {"message": {"content": content}, "usage": usage, "done": True}
 
     def list(self) -> ListResponse:
         """
         Returns a list of available Anthropic models in Ollama format.
         Uses the Anthropic API to get the current list of models.
         """
-        headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
-
-        response = requests.get("https://api.anthropic.com/v1/models", headers=headers)
-        response.raise_for_status()
-
-        return convert_anthropic_models_to_ollama_response(response.json())
+        # iterating fetches further pages, if any
+        models = self.client.models.list(limit=1000)
+        return convert_anthropic_models_to_ollama_response(models)

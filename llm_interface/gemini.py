@@ -12,97 +12,223 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import base64
 import json
-import logging
+import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
+import httpx
+import httpx2
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from ollama import ListResponse
-from pydantic import BaseModel
+
+from . import errors
+from .errors import error_response
+from .utils import (
+    GEMINI,
+    PROVIDER_ITEMS,
+    clean_api_key,
+    get_provider_items,
+    image_media_type,
+    redact_api_key,
+    tag_provider_items,
+    warn_temperature_ignored,
+)
+
+# Gemini 3 and later reject a tool call without its thought signature. For calls
+# that Gemini did not make, the API documents this value to skip the check. The
+# SDK base64-encodes signatures, so it is decoded here to arrive as written.
+_SKIP_SIGNATURE_CHECK = base64.urlsafe_b64decode("skip_thought_signature_validator")
+
+# What a finish reason other than STOP means; the ones not listed are bad answers
+# (malformed or unexpected tool calls, ...) that are worth another try.
+_FINISH_ERRORS = {
+    "MAX_TOKENS": errors.LENGTH,
+    "CONTINUATION": errors.LENGTH,
+    "SAFETY": errors.CONTENT_FILTER,
+    "RECITATION": errors.CONTENT_FILTER,
+    "LANGUAGE": errors.CONTENT_FILTER,
+    "BLOCKLIST": errors.CONTENT_FILTER,
+    "PROHIBITED_CONTENT": errors.CONTENT_FILTER,
+    "SPII": errors.CONTENT_FILTER,
+    "MODEL_ARMOR": errors.CONTENT_FILTER,
+    "ESCALATION": errors.CONTENT_FILTER,
+    "IMAGE_SAFETY": errors.CONTENT_FILTER,
+    "IMAGE_PROHIBITED_CONTENT": errors.CONTENT_FILTER,
+    "IMAGE_RECITATION": errors.CONTENT_FILTER,
+    # the request or the account is at fault, not the answer
+    "MISSING_THOUGHT_SIGNATURE": errors.REQUEST,
+    "PUP_LIMITED_DISABLED": errors.REQUEST,
+}
+
+
+def _gemini_version(model: str) -> Tuple[int, int]:
+    """(major, minor) of a model name. Unversioned Gemini names such as
+    "gemini-helium" are current models, so they compare as newer than any version;
+    other model families compare as older."""
+    name = model.split("/")[-1]
+    match = re.match(r"gemini-(\d+)(?:\.(\d+))?", name)
+    if match:
+        return int(match[1]), int(match[2] or 0)
+    return (999, 0) if name.startswith("gemini-") else (0, 0)
+
+
+def _wrap_refs(node: Any) -> Any:
+    """A copy of a JSON schema in which no ``$ref`` has siblings such as a
+    description, which Gemini does not allow; it moves into an ``anyOf``."""
+    if isinstance(node, list):
+        return [_wrap_refs(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    node = {key: _wrap_refs(value) for key, value in node.items()}
+    if isinstance(node.get("$ref"), str) and any(
+        not key.startswith("$") for key in node
+    ):
+        node = {"anyOf": [{"$ref": node.pop("$ref")}], **node}
+    return node
 
 
 def translate_tools_for_gemini(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Translates tools from Ollama format to Gemini format.
     """
-    gemini_tools = []
+    declarations = []
     for tool in tools:
         function = tool["function"]
-        gemini_tool = {
-            "function_declarations": [
-                {
-                    "name": function["name"],
-                    "description": function["description"],
-                    "parameters": {
-                        "type": "OBJECT",
-                        "properties": function["parameters"]["properties"],
-                        "required": function["parameters"]["required"],
-                    },
-                }
-            ]
+        declaration = {
+            "name": function["name"],
+            "description": function.get("description", ""),
         }
-        gemini_tools.append(gemini_tool)
-    return gemini_tools
+        if function.get("parameters"):
+            declaration["parameters_json_schema"] = _wrap_refs(function["parameters"])
+        declarations.append(declaration)
+    return [{"function_declarations": declarations}]
 
 
 def translate_messages_for_gemini(
     messages: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
+) -> Tuple[Optional[str], List[types.Content]]:
     """
-    Translates messages from Ollama format to Gemini format.
-    Handles text, tool calls, and images.
-    """
-    gemini_messages = []
-    for msg in messages:
-        if msg["role"] == "system":
-            # Skip system messages as they're handled separately
-            continue
-        if msg["role"] == "tool":
-            # Convert tool responses to proper Gemini functionResponse format
-            content = {
-                "functionResponse": {
-                    "name": msg["name"],
-                    "response": {
-                        "name": msg["name"],
-                        "content": json.loads(msg["content"]),
-                    },
-                }
-            }
-            gemini_messages.append({"role": "user", "parts": [content]})
-        elif msg["role"] == "assistant" and "tool_calls" in msg:
-            # Convert assistant tool calls to proper Gemini functionCall format
-            tool_call = msg["tool_calls"][0]["function"]
-            content = {
-                "functionCall": {
-                    "name": tool_call["name"],
-                    "args": (
-                        json.loads(tool_call["arguments"])
-                        if isinstance(tool_call["arguments"], str)
-                        else tool_call["arguments"]
-                    ),
-                }
-            }
-            gemini_messages.append({"role": "model", "parts": [content]})
-        else:
-            parts = []
-            # Add text content if it exists
-            if "content" in msg and msg["content"]:
-                parts.append({"text": msg["content"]})
-            # Check if message contains images
-            if "images" in msg and msg["images"]:
-                # Add each image as a separate part
-                for image_path in msg["images"]:
-                    image = types.Part.from_bytes(
-                        data=Path(image_path).read_bytes(), mime_type="image/jpeg"
-                    )
-                    parts.append(image)
-            role = "user" if msg["role"] == "user" else "model"
-            gemini_messages.append({"role": role, "parts": parts})
+    Translates messages from Ollama format to (system instruction, contents).
 
-    return gemini_messages
+    An assistant turn with tool calls becomes the parts Gemini produced when the
+    message has them, otherwise one function call per tool call. The results of a
+    turn become a single content, in the order of the calls.
+    """
+    system_parts: List[str] = []
+    contents: List[types.Content] = []
+    positions: Dict[str, int] = {}  # of the calls in the last assistant turn, by id
+    sent_calls: List[types.FunctionCall] = []  # the same calls as Gemini sees them
+    results: List[Dict[str, Any]] = []
+
+    for i, msg in enumerate(messages):
+        role = msg["role"]
+        if role == "system":
+            if msg.get("content"):
+                system_parts.append(msg["content"])
+        elif role == "tool":
+            results.append(msg)
+            if i + 1 == len(messages) or messages[i + 1]["role"] != "tool":
+                parts = _function_response_parts(results, positions, sent_calls)
+                contents.append(types.Content(role="user", parts=parts))
+                results = []
+        else:
+            items = get_provider_items(msg, GEMINI)
+            if items:
+                # signatures are base64 text here, which only JSON input decodes
+                content = types.Content.model_validate_json(
+                    json.dumps({"role": "model", "parts": items})
+                )
+            else:
+                content = types.Content(
+                    role="user" if role == "user" else "model",
+                    parts=_message_parts(msg),
+                )
+            if content.parts:  # Gemini rejects contents without parts
+                contents.append(content)
+            if msg.get("tool_calls"):
+                calls = [part for part in content.parts if part.function_call]
+                if not calls[0].thought_signature:
+                    calls[0].thought_signature = _SKIP_SIGNATURE_CHECK
+                sent_calls = [part.function_call for part in calls]
+                positions = {
+                    tool_call["id"]: n
+                    for n, tool_call in enumerate(msg["tool_calls"])
+                    if tool_call.get("id")
+                }
+
+    return "\n\n".join(system_parts) or None, contents
+
+
+def _message_parts(msg: Dict[str, Any]) -> List[types.Part]:
+    """The parts for a message that Gemini did not write: text, images and calls."""
+    parts = []
+    # a user message is never dropped, so Gemini always has a turn to answer
+    text = msg.get("content") or ""
+    if text or (msg["role"] == "user" and not msg.get("images")):
+        parts.append(types.Part(text=text))
+    for image in msg.get("images") or []:
+        parts.append(
+            types.Part.from_bytes(
+                data=Path(image).read_bytes(), mime_type=image_media_type(image)
+            )
+        )
+    for tool_call in msg.get("tool_calls") or []:
+        function = tool_call.get("function", tool_call)
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                pass  # wrapped below; the model sees what it wrote
+        if arguments and not isinstance(arguments, dict):
+            arguments = {"arguments": arguments}
+        parts.append(
+            types.Part(
+                function_call=types.FunctionCall(
+                    id=tool_call.get("id") or None,
+                    name=function["name"],
+                    args=arguments or {},
+                )
+            )
+        )
+    return parts
+
+
+def _function_response_parts(
+    results: List[Dict[str, Any]],
+    positions: Dict[str, int],
+    calls: List[types.FunctionCall],
+) -> List[types.Part]:
+    """The parts for the results of one assistant turn, in the order of its calls.
+    A result without a known id answers the call at its own position."""
+    ordered = sorted(
+        (
+            (positions.get(result.get("tool_call_id"), i), result)
+            for i, result in enumerate(results)
+        ),
+        key=lambda item: item[0],
+    )
+    parts = []
+    for position, result in ordered:
+        # an id that LLMInterface got but Gemini did not send is not sent back
+        call = calls[position] if position < len(calls) else types.FunctionCall()
+        content = "" if result.get("content") is None else str(result["content"])
+        parts.append(
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id=call.id,
+                    name=call.name or result.get("name"),
+                    response={"error" if result.get("is_error") else "output": content},
+                )
+            )
+        )
+    return parts
 
 
 def convert_gemini_models_to_ollama_response(models_data) -> ListResponse:
@@ -133,75 +259,37 @@ def convert_gemini_models_to_ollama_response(models_data) -> ListResponse:
     return ListResponse(models=ollama_models)
 
 
-class GeminiWrapper:
-    def __init__(self, api_key: str, max_tokens: int = 4096, timeout: float = 600.0):
-        # Dynamically detect whether HttpOptions expects timeout in milliseconds (int) or seconds (float)
-        timeout_value = self._get_appropriate_timeout_value(timeout)
+def _api_error(e: genai_errors.APIError, api_key: str) -> Dict[str, Any]:
+    # google.rpc.RetryInfo somewhere in the body of the error
+    delay = re.search(r'"retryDelay": "([\d.]+)s"', json.dumps(e.details))
+    return error_response(
+        redact_api_key(f"Gemini API error: {e}", api_key),
+        errors.error_type_for_status(e.code),
+        retry_after=float(delay[1]) if delay else None,
+    )
 
+
+class GeminiWrapper:
+    def __init__(
+        self,
+        api_key: str,
+        max_tokens: int = 4096,
+        timeout: float = 600.0,
+        effort: Optional[str] = None,
+    ):
+        self.api_key = clean_api_key(api_key, "Gemini")
+        # Without vertexai=False, GOOGLE_GENAI_USE_VERTEXAI in the environment would
+        # send the API key to Vertex AI. The SDK does not retry unless told to.
         self.client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=timeout_value),
+            api_key=self.api_key,
+            vertexai=False,
+            http_options=types.HttpOptions(
+                api_version="v1beta", timeout=int(timeout * 1000)  # milliseconds
+            ),
         )
         self.max_tokens = max_tokens
-
-    def _get_appropriate_timeout_value(self, timeout_seconds: float) -> int | float:
-        """
-        Determine the appropriate timeout value for HttpOptions.
-
-        This method inspects the HttpOptions timeout field to determine if it expects
-        milliseconds (int) or seconds (float), making the implementation future-proof
-        against API changes.
-
-        Args:
-            timeout_seconds: Timeout value in seconds
-
-        Returns:
-            Timeout value in the format expected by HttpOptions (int for ms, float for seconds)
-        """
-        try:
-            # Get the HttpOptions model fields (it's a Pydantic model)
-            model_fields = types.HttpOptions.model_fields
-            timeout_field = model_fields.get("timeout")
-
-            if timeout_field is None:
-                # Fallback: if no timeout field found, assume milliseconds (current behavior)
-                return int(timeout_seconds * 1000)
-
-            # Check the type annotation
-            timeout_annotation = timeout_field.annotation
-
-            # Extract the actual types from the annotation
-            if hasattr(timeout_annotation, "__args__"):
-                # Handle Union/Optional types (e.g., Optional[int] = Union[int, None])
-                actual_types = list(timeout_annotation.__args__)
-            else:
-                # Handle simple types
-                actual_types = [timeout_annotation]
-
-            # Remove None type for Optional handling
-            non_none_types = [t for t in actual_types if t is not type(None)]
-
-            if not non_none_types:
-                # Fallback: if no concrete types found, assume milliseconds
-                return int(timeout_seconds * 1000)
-
-            # Check what types are expected
-            has_int = int in non_none_types
-            has_float = float in non_none_types
-
-            if has_float and not has_int:
-                # API expects float (likely seconds)
-                return timeout_seconds
-            elif has_int and not has_float:
-                # API expects int (likely milliseconds) - current behavior
-                return int(timeout_seconds * 1000)
-            else:
-                # fallback to current behavior (milliseconds)
-                return int(timeout_seconds * 1000)
-
-        except Exception:
-            # If any error occurs during inspection, fallback to current behavior
-            return int(timeout_seconds * 1000)
+        self.effort = effort
+        self._temperature_warned: Set[str] = set()
 
     def list(self) -> ListResponse:
         """List available models in Ollama format."""
@@ -220,96 +308,137 @@ class GeminiWrapper:
         Args:
             messages: List of message dictionaries with 'role' and 'content'
             tools: Optional list of tool definitions
-            **kwargs: Additional parameters including model name, temperature, etc.
+            **kwargs: ``model``, ``max_tokens``, ``options`` (temperature),
+                ``response_schema`` (Pydantic model), ``tool_choice`` ("none" stops
+                the model from calling tools).
+
+        Returns:
+            The shared response dict: ``message`` (content, tool_calls,
+            provider_items), ``usage``, ``done``; or an ``error`` entry.
+
+        Raises:
+            ValueError: For a response_schema together with tools on a model before
+                Gemini 3.
         """
-        try:
-            # Extract system message if present
-            system_message = next(
-                (msg["content"] for msg in messages if msg["role"] == "system"), None
-            )
+        model = kwargs.get("model", "gemini-3.8-flash")
+        system_instruction, contents = translate_messages_for_gemini(messages)
+        if not contents and system_instruction:
+            # Gemini needs something to answer
+            contents = [
+                types.Content(role="user", parts=[types.Part(text=system_instruction)])
+            ]
+            system_instruction = None
 
-            # Convert messages to Gemini format
-            contents = translate_messages_for_gemini(messages)
-            if system_message:
-                # Add system message as first content
-                contents.insert(
-                    0,
-                    {"role": "user", "parts": [{"text": f"System: {system_message}"}]},
+        config: Dict[str, Any] = {
+            "max_output_tokens": kwargs.get("max_tokens", self.max_tokens),
+            "system_instruction": system_instruction,
+        }
+
+        temperature = kwargs.get("options", {}).get("temperature")
+        if temperature is not None:
+            if _gemini_version(model) < (3, 5):
+                config["temperature"] = temperature
+            else:
+                warn_temperature_ignored(model, self._temperature_warned)
+
+        if self.effort is not None:
+            config["thinking_config"] = {"thinking_level": self.effort}
+
+        if tools:
+            config["tools"] = translate_tools_for_gemini(tools)
+            # LLMInterface runs the tools
+            config["automatic_function_calling"] = {"disable": True}
+            # the default mode depends on whether there is a schema as well
+            if kwargs.get("tool_choice") == "none":
+                config["tool_config"] = {"function_calling_config": {"mode": "NONE"}}
+
+        schema = kwargs.get("response_schema")
+        if schema is not None:
+            if tools and _gemini_version(model) < (3, 0):
+                raise ValueError(
+                    "Gemini models before Gemini 3 do not support structured output "
+                    "with function calling/tools."
                 )
+            config["response_mime_type"] = "application/json"
+            config["response_json_schema"] = _wrap_refs(schema.model_json_schema())
 
-            # Prepare configuration
-            config = {}
-            if "max_tokens" in kwargs:
-                config["max_output_tokens"] = kwargs["max_tokens"]
-            elif self.max_tokens:
-                config["max_output_tokens"] = self.max_tokens
-
-            if "options" in kwargs and "temperature" in kwargs["options"]:
-                config["temperature"] = kwargs["options"]["temperature"]
-
-            # Handle tools if provided
-            if tools:
-                gemini_tools = translate_tools_for_gemini(tools)
-                config["tools"] = gemini_tools
-                # AUTO means the model can decide when to call the function
-                # ANY means it will always call a function
-                config["tool_config"] = {"function_calling_config": {"mode": "AUTO"}}
-
-            # Handle structured output if response_schema is provided
-            if "response_schema" in kwargs:
-                schema = kwargs["response_schema"]
-                if isinstance(schema, type) and issubclass(schema, BaseModel):
-                    if tools:
-                        raise ValueError(
-                            "The Gemini API does not support structured output with function calling/tools."
-                        )
-                    config.update(
-                        {
-                            "response_mime_type": "application/json",
-                            "response_schema": schema,
-                        }
-                    )
-
+        try:
             response = self.client.models.generate_content(
-                model=kwargs.get("model", "gemini-2.0-flash"),
-                contents=contents,
-                config=config,
+                model=model, contents=contents, config=config
+            )
+        except genai_errors.APIError as e:
+            return _api_error(e, self.api_key)
+        except json.JSONDecodeError as e:
+            return error_response(f"The response is not JSON: {e}", errors.SERVER)
+        # google-genai 2.x uses httpx, 3.x httpx2
+        except (httpx.TimeoutException, httpx2.TimeoutException):
+            return error_response("Request timed out.", errors.TIMEOUT)
+        except (httpx.RequestError, httpx2.RequestError) as e:
+            return error_response(f"Connection error: {e}", errors.CONNECTION)
+
+        return self._translate_response(response)
+
+    @staticmethod
+    def _translate_response(response: types.GenerateContentResponse) -> Dict[str, Any]:
+        metadata = (
+            response.usage_metadata or types.GenerateContentResponseUsageMetadata()
+        )
+        thoughts = metadata.thoughts_token_count or 0
+        usage = {
+            "prompt_tokens": metadata.prompt_token_count or 0,
+            "completion_tokens": (metadata.candidates_token_count or 0) + thoughts,
+            "total_tokens": metadata.total_token_count or 0,
+            "cached_tokens": metadata.cached_content_token_count or 0,
+            "cache_creation_tokens": 0,  # not reported
+            "reasoning_tokens": thoughts,
+        }
+
+        feedback = response.prompt_feedback
+        if feedback and feedback.block_reason:
+            return error_response(
+                f"The prompt was blocked: {feedback.block_reason.value} "
+                f"{feedback.block_reason_message or ''}".rstrip(),
+                errors.CONTENT_FILTER,
+                usage,
+            )
+        if not response.candidates:
+            return error_response(
+                "The response has no answer.", errors.PROVIDER_SPECIFIC, usage
             )
 
-            # Create response object
-            result = {}
+        candidate = response.candidates[0]
+        reason = candidate.finish_reason.value if candidate.finish_reason else "STOP"
+        if reason != "STOP":
+            return error_response(
+                f"The answer is incomplete: {reason} "
+                f"{candidate.finish_message or ''}".rstrip(),
+                _FINISH_ERRORS.get(reason, errors.PROVIDER_SPECIFIC),
+                usage,
+            )
 
-            # Add token usage to the response object
-            if hasattr(response, "usage_metadata"):
-                result["usage"] = {
-                    "prompt_tokens": response.usage_metadata.prompt_token_count,
-                    "completion_tokens": response.usage_metadata.candidates_token_count,
-                    "total_tokens": response.usage_metadata.total_token_count,
-                }
+        parts = response.parts or []
+        text = "".join(part.text for part in parts if part.text and not part.thought)
+        tool_calls = [
+            {
+                "id": part.function_call.id or f"call_{uuid.uuid4().hex}",
+                "name": part.function_call.name,
+                "arguments": json.dumps(part.function_call.args or {}),
+            }
+            for part in parts
+            if part.function_call
+        ]
+        if not tool_calls and not text.strip():
+            return error_response(
+                "The answer is empty.", errors.PROVIDER_SPECIFIC, usage
+            )
 
-            # Check for function calls in the response
-            if hasattr(response, "candidates") and response.candidates[0].content.parts:
-                for part in response.candidates[0].content.parts:
-                    if (
-                        hasattr(part, "function_call")
-                        and part.function_call is not None
-                    ):
-                        result["message"] = {
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": getattr(part.function_call, "id", ""),
-                                    "name": part.function_call.name,
-                                    "arguments": json.dumps(part.function_call.args),
-                                }
-                            ],
-                        }
-                        return result
-
-            # Return regular message response
-            result["message"] = {"content": response.text}
-            return result
-
-        except Exception as e:
-            logging.error(f"Error in Gemini chat: {str(e)}")
-            raise e
+        message: Dict[str, Any] = {"content": text}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+            # everything the model produced, thought signatures included
+            items = [part.model_dump(mode="json", exclude_none=True) for part in parts]
+            message[PROVIDER_ITEMS] = tag_provider_items(
+                GEMINI,
+                [item for item in items if item],
+            )
+        return {"message": message, "usage": usage, "done": not tool_calls}

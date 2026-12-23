@@ -254,8 +254,8 @@ class TestLLMInterface(unittest.TestCase):
             field2: int
 
         # Mock the response from the chat method
-        raw_response = '{"field1": "direct", "field2": 123}'
-        stripped_response = '{"field1": "direct", "field2": 123}'  # Assuming the stripped response is the same for simplicity
+        raw_response = 'Sure! {"field1": "direct", "field2": 123}'
+        stripped_response = '{"field1": "direct", "field2": 123}'
         self.llm_interface.support_json_mode = (
             False  # Simulate model without JSON mode support
         )
@@ -279,7 +279,7 @@ class TestLLMInterface(unittest.TestCase):
             self.assertEqual(response, expected_response)
 
             # Ensure _strip_text_from_json_response was called
-            mock_strip.assert_called_once_with(raw_response)
+            mock_strip.assert_called_with(raw_response)
 
     def test_chat_with_tool_calls(self):
         # Create a mock tool
@@ -404,10 +404,12 @@ class TestLLMInterface(unittest.TestCase):
 
         # Make the chat request
         with self.assertLogs(level="ERROR") as log:
-            _ = self.llm_interface.chat(
-                messages=[{"role": "user", "content": "Use an invalid tool"}],
-                tools=[mock_tool],
-            )
+            # the mock never gives a final answer, which is an error
+            with self.assertRaises(ModelError):
+                self.llm_interface.chat(
+                    messages=[{"role": "user", "content": "Use an invalid tool"}],
+                    tools=[mock_tool],
+                )
 
             # Verify error was logged
             self.assertTrue(
@@ -443,10 +445,12 @@ class TestLLMInterface(unittest.TestCase):
 
         # Make the chat request
         with self.assertLogs(level="ERROR") as log:
-            _ = self.llm_interface.chat(
-                messages=[{"role": "user", "content": "Use the error tool"}],
-                tools=[error_tool],
-            )
+            # the mock never gives a final answer, which is an error
+            with self.assertRaises(ModelError):
+                self.llm_interface.chat(
+                    messages=[{"role": "user", "content": "Use the error tool"}],
+                    tools=[error_tool],
+                )
 
             # Verify error was logged
             self.assertTrue(

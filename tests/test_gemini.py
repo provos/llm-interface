@@ -12,635 +12,698 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import unittest
+"""The tests talk to the real SDK over a fake transport, so they check the JSON
+that would go to Google and work with google-genai 2.x (httpx) and 3.x (httpx2)."""
+
+import base64
+import copy
+import json
+import logging
 from datetime import datetime, timezone
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from typing import Dict, List, Optional
+from unittest.mock import patch
 
-from pydantic import BaseModel
+import httpx
+import httpx2
+import pytest
+from pydantic import BaseModel, Field
 
+from llm_interface import errors, tool
 from llm_interface.gemini import (
     GeminiWrapper,
     convert_gemini_models_to_ollama_response,
-    translate_messages_for_gemini,
-    translate_tools_for_gemini,
 )
+from llm_interface.llm_interface import LLMInterface
+from llm_interface.utils import PROVIDER_ITEMS, tag_provider_items
+
+URL = "https://generativelanguage.googleapis.com/v1beta/models"
+PNG = b"\x89PNG\r\n\x1a\n\xfb\xff\xfe"
+JPEG = b"\xff\xd8\xff\xe0rest"
+USER = {"role": "user", "content": "Hello"}
+USER_CONTENT = {"role": "user", "parts": [{"text": "Hello"}]}
+
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "location": {"type": "string", "description": "The location"},
+                "unit": {"type": "string", "default": None},
+            },
+            "required": ["location"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 
-class MockGenaiModel:
-    def __init__(self, name):
-        self.name = name
+class Person(BaseModel):
+    name: str
+    age: int
 
 
-class MockGenaiPart:
-    def __init__(self, text=None, function_call=None):
-        self.text = text
-        self.function_call = function_call
+def candidate(*parts, finish_reason="STOP", usage=None):
+    answer = {
+        "content": {"role": "model", "parts": list(parts)},
+        "finishReason": finish_reason,
+    }
+    return {"candidates": [answer], "usageMetadata": usage or {}}
 
 
-class MockGenaiFunctionCall:
-    def __init__(self, name, args, id="tool_123"):
-        self.name = name
-        self.args = args
-        self.id = id
+class FakeGemini:
+    """Answers the requests of a GeminiWrapper and records them."""
+
+    def __init__(self, api_key="test-key", **kwargs):
+        self.wrapper = GeminiWrapper(api_key=api_key, **kwargs)
+        api_client = self.wrapper.client._api_client
+        # the SDK version decides which of the two libraries it uses
+        self.http = (
+            httpx if isinstance(api_client._httpx_client, httpx.Client) else httpx2
+        )
+        api_client._httpx_client = self.http.Client(
+            transport=self.http.MockTransport(self._handle)
+        )
+        self.requests = []
+        self.replies = []
+
+    def _handle(self, request):
+        self.requests.append(request)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        status, body = reply
+        if isinstance(body, str):
+            return self.http.Response(status, text=body)
+        return self.http.Response(status, json=body)
+
+    def reply(self, body, status=200):
+        self.replies.append((status, body))
+        return self
+
+    def answer(self, *parts, finish_reason="STOP", usage=None):
+        return self.reply(candidate(*parts, finish_reason=finish_reason, usage=usage))
+
+    def chat(self, messages=None, **kwargs):
+        return self.wrapper.chat(messages=messages or [USER], **kwargs)
+
+    def body(self, index=-1):
+        return json.loads(self.requests[index].content)
+
+    def interface(self, tmp_path, **kwargs):
+        return LLMInterface(
+            model_name="gemini-3.8-flash",
+            log_dir=str(tmp_path),
+            client=self.wrapper,
+            support_structured_outputs=True,
+            use_cache=False,
+            **kwargs,
+        )
 
 
-class MockGenaiContent:
-    def __init__(self, parts):
-        self.parts = parts
+@pytest.fixture
+def gemini():
+    return FakeGemini()
 
 
-class MockGenaiCandidate:
-    def __init__(self, content):
-        self.content = content
+def text(value):
+    return {"text": value}
 
 
-class MockGenaiResponse:
-    def __init__(self, text=None, candidates=None, usage_metadata=None):
-        self.text = text
-        self.candidates = candidates
-        self.usage_metadata = usage_metadata
+def call(name, args=None, id=None, signature=None):
+    function_call = {"name": name, "args": args or {}}
+    if id:
+        function_call["id"] = id
+    part = {"functionCall": function_call}
+    if signature:
+        part["thoughtSignature"] = signature
+    return part
 
 
-class MockGenaiUsageMetadata:
-    def __init__(self, prompt_token_count, candidates_token_count, total_token_count):
-        self.prompt_token_count = prompt_token_count
-        self.candidates_token_count = candidates_token_count
-        self.total_token_count = total_token_count
+def result(name, response, id=None):
+    function_response = {"name": name, "response": response}
+    if id:
+        function_response["id"] = id
+    return {"functionResponse": function_response}
 
 
-class TestGeminiUtils(unittest.TestCase):
-    def test_translate_tools_for_gemini(self):
-        ollama_tools = [
-            {
-                "function": {
-                    "name": "get_weather",
-                    "description": "Get the current weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "location": {
-                                "type": "string",
-                                "description": "The location",
-                            },
-                            "unit": {
-                                "type": "string",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
-                        },
-                        "required": ["location"],
-                    },
-                }
-            }
+# Client
+
+
+def test_client_ignores_the_vertex_environment(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "some-project")
+    gemini = FakeGemini(timeout=30.5).answer(text("Hi"))
+    gemini.chat()
+
+    request = gemini.requests[0]
+    assert str(request.url) == f"{URL}/gemini-3.8-flash:generateContent"
+    assert request.headers["x-goog-api-key"] == "test-key"
+    options = gemini.wrapper.client._api_client._http_options
+    assert options.timeout == 30500  # milliseconds
+    assert set(request.extensions["timeout"].values()) == {30.5}  # seconds
+
+
+def test_list_reads_every_page(gemini):
+    gemini.reply({"models": [{"name": "models/a"}], "nextPageToken": "t"})
+    gemini.reply({"models": [{"name": "models/b"}]})
+    assert [m.model for m in gemini.wrapper.list().models] == ["models/a", "models/b"]
+
+
+@patch("llm_interface.gemini.datetime")
+def test_convert_gemini_models_to_ollama_response(mock_datetime):
+    now = datetime(2025, 4, 19, 12, 0, 0, tzinfo=timezone.utc)
+    mock_datetime.now.return_value = now
+    response = convert_gemini_models_to_ollama_response(
+        [SimpleNamespace(name="models/gemini-3.8-flash")]
+    )
+    assert response.models[0].model == "models/gemini-3.8-flash"
+    assert response.models[0].modified_at == now
+    assert response.models[0].details.family == "gemini"
+
+
+# Requests
+
+
+def test_plain_chat(gemini):
+    gemini.answer(
+        text("Hi "),
+        {"text": "secret", "thought": True},
+        text("there!"),
+        usage={
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 5,
+            "thoughtsTokenCount": 7,
+            "cachedContentTokenCount": 4,
+            "totalTokenCount": 22,
+        },
+    )
+    assert gemini.chat(model="models/gemini-4-carbon", max_tokens=99) == {
+        "message": {"content": "Hi there!"},
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 12,
+            "total_tokens": 22,
+            "cached_tokens": 4,
+            "cache_creation_tokens": 0,
+            "reasoning_tokens": 7,
+        },
+        "done": True,
+    }
+    assert str(gemini.requests[0].url) == f"{URL}/gemini-4-carbon:generateContent"
+    assert gemini.body() == {
+        "contents": [USER_CONTENT],
+        "generationConfig": {"maxOutputTokens": 99},
+    }
+
+
+def test_system_prompts_become_the_system_instruction(gemini):
+    gemini.answer(text("Hi"))
+    gemini.chat(
+        [
+            {"role": "system", "content": "Be concise."},
+            {"role": "system", "content": ""},
+            USER,
+            {"role": "assistant", "content": "Hi"},
+            {"role": "assistant", "content": ""},
+            {"role": "system", "content": "Be kind."},
+            USER,
         ]
-        expected_gemini_tools = [
+    )
+    body = gemini.body()
+    assert body["systemInstruction"]["parts"] == [text("Be concise.\n\nBe kind.")]
+    assert body["contents"] == [
+        USER_CONTENT,
+        {"role": "model", "parts": [text("Hi")]},
+        USER_CONTENT,
+    ]
+
+
+def test_system_prompt_alone_is_sent_as_the_question(gemini):
+    gemini.answer(text("Hi"))
+    gemini.chat([{"role": "system", "content": "Hello"}])
+    assert gemini.body()["contents"] == [USER_CONTENT]
+    assert "systemInstruction" not in gemini.body()
+
+
+def test_empty_user_message_is_still_the_last_turn(gemini):
+    empty = {"role": "user", "content": ""}
+    gemini.answer(text("Hi")).answer(text("Hi"))
+    gemini.chat([{"role": "system", "content": "Be kind."}, empty])
+    assert gemini.body()["contents"] == [{"role": "user", "parts": [text("")]}]
+    assert gemini.body()["systemInstruction"]["parts"] == [text("Be kind.")]
+
+    gemini.chat([USER, {"role": "assistant", "content": "Hi"}, empty])
+    assert gemini.body()["contents"][1:] == [
+        {"role": "model", "parts": [text("Hi")]},
+        {"role": "user", "parts": [text("")]},
+    ]
+
+
+def test_tools_request(gemini):
+    gemini.answer(text("Hi")).answer(text("Hi"))
+    no_parameters = {"function": {"name": "now", "description": "Get the time"}}
+    tools = [WEATHER_TOOL, no_parameters]
+    before = copy.deepcopy(tools)
+
+    gemini.chat(tools=tools)
+    assert gemini.body() == {
+        "contents": [USER_CONTENT],
+        "tools": [
             {
-                "function_declarations": [
+                "functionDeclarations": [
                     {
                         "name": "get_weather",
                         "description": "Get the current weather",
-                        "parameters": {
-                            "type": "OBJECT",
-                            "properties": {
-                                "location": {
-                                    "type": "string",
-                                    "description": "The location",
-                                },
-                                "unit": {
-                                    "type": "string",
-                                    "enum": ["celsius", "fahrenheit"],
-                                },
-                            },
-                            "required": ["location"],
-                        },
-                    }
+                        "parameters_json_schema": WEATHER_TOOL["function"][
+                            "parameters"
+                        ],
+                    },
+                    {"name": "now", "description": "Get the time"},
                 ]
             }
-        ]
-        self.assertEqual(
-            translate_tools_for_gemini(ollama_tools), expected_gemini_tools
+        ],
+        # no toolConfig: Gemini's default mode depends on the use of a schema
+        "generationConfig": {"maxOutputTokens": 4096},
+    }
+
+    gemini.chat(tools=tools, tool_choice="none")
+    assert gemini.body()["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
+    assert gemini.body()["tools"] == gemini.body(0)["tools"]
+    assert tools == before
+
+
+def test_images(gemini, tmp_path):
+    (tmp_path / "a.jpg").write_bytes(PNG)  # the content decides, not the name
+    (tmp_path / "b.jpg").write_bytes(JPEG)
+    images = [str(tmp_path / "a.jpg"), str(tmp_path / "b.jpg")]
+    gemini.answer(text("A boat"))
+    gemini.chat(
+        [
+            {"role": "user", "content": "What is this?", "images": images},
+            {"role": "assistant", "tool_calls": [{"id": "1", "name": "f"}]},
+            {"role": "tool", "tool_call_id": "1", "content": "ok"},
+        ],
+        tools=[WEATHER_TOOL],
+    )
+    contents = gemini.body()["contents"]
+    question, png, jpeg = contents[0]["parts"]
+    assert question == text("What is this?")
+    for part, media_type, data in ((png, "image/png", PNG), (jpeg, "image/jpeg", JPEG)):
+        blob = part["inlineData"]
+        # google-genai 2.x and 3.x spell it differently; the API takes both
+        assert (blob.get("mimeType") or blob.get("mime_type")) == media_type
+        assert base64.urlsafe_b64decode(blob["data"]) == data
+    assert contents[1]["parts"][0]["functionCall"]["name"] == "f"
+    assert contents[2]["parts"] == [result("f", {"output": "ok"}, id="1")]
+
+
+@pytest.mark.parametrize(
+    "model,sent",
+    [
+        ("gemini-2.5-flash", True),
+        ("models/gemini-2.0-flash-001", True),
+        ("gemini-3-pro-preview", True),
+        ("gemini-3.1-flash-lite", True),
+        ("gemma-3-27b-it", True),
+        ("gemini-3.5-flash-lite", False),
+        ("models/gemini-3.8-flash", False),
+        ("gemini-4-carbon", False),
+        ("gemini-10-flash", False),
+        ("gemini-helium", False),
+        ("models/gemini-flash-latest", False),
+    ],
+)
+def test_temperature(gemini, caplog, model, sent):
+    gemini.answer(text("Hi")).answer(text("Hi"))
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            gemini.chat(model=model, options={"temperature": 0.0})
+    assert ("temperature" in gemini.body()["generationConfig"]) == sent
+    warnings = [r for r in caplog.records if "temperature" in r.getMessage()]
+    assert len(warnings) == (0 if sent else 1)
+
+
+def test_effort_is_the_thinking_level():
+    gemini = FakeGemini(effort="medium").answer(text("Hi"))
+    gemini.chat()
+    assert gemini.body()["generationConfig"]["thinkingConfig"] == {
+        "thinking_level": "MEDIUM"
+    }
+
+
+# Structured output
+
+
+class Node(BaseModel):
+    scores: Dict[str, int]
+    children: List["Node"] = []
+    note: Optional[str] = None
+
+
+@pytest.mark.parametrize("schema", [Person, Node])
+def test_structured_output_sends_the_plain_schema(gemini, schema):
+    gemini.answer(text('{"name": "Bob", "age": 30}'))
+    response = gemini.chat(response_schema=schema)
+    assert response["message"]["content"] == '{"name": "Bob", "age": 30}'
+    assert gemini.body()["generationConfig"] == {
+        "maxOutputTokens": 4096,
+        "responseMimeType": "application/json",
+        "responseJsonSchema": schema.model_json_schema(),
+    }
+
+
+class Address(BaseModel):
+    city: str
+
+
+class Customer(BaseModel):
+    home: Address = Field(description="where they live")
+    work: Address
+
+
+def test_references_have_no_siblings(gemini):
+    gemini.answer(text("{}"))
+    function = {"name": "save", "parameters": Customer.model_json_schema()}
+    gemini.chat(tools=[{"function": function}], response_schema=Customer)
+    expected = Customer.model_json_schema()
+    ref = {"$ref": "#/$defs/Address"}
+    assert expected["properties"] == {
+        "home": {**ref, "description": "where they live"},
+        "work": ref,
+    }
+    expected["properties"]["home"] = {
+        "anyOf": [ref],
+        "description": "where they live",
+    }
+    body = gemini.body()
+    declaration = body["tools"][0]["functionDeclarations"][0]
+    assert body["generationConfig"]["responseJsonSchema"] == expected
+    assert declaration["parameters_json_schema"] == expected
+    assert function["parameters"] == Customer.model_json_schema()
+
+
+@pytest.mark.parametrize("model", ["gemini-3-flash-preview", "gemini-helium"])
+def test_structured_output_with_tools(gemini, model):
+    gemini.answer(text("{}"))
+    gemini.chat(model=model, tools=[WEATHER_TOOL], response_schema=Person)
+    body = gemini.body()
+    assert body["tools"] and "toolConfig" not in body
+    assert body["generationConfig"]["responseJsonSchema"] == (
+        Person.model_json_schema()
+    )
+
+
+def test_structured_output_with_tools_needs_gemini_3(gemini):
+    with pytest.raises(ValueError, match="before Gemini 3"):
+        gemini.chat(
+            model="models/gemini-2.5-pro", tools=[WEATHER_TOOL], response_schema=Person
         )
+    assert not gemini.requests
 
-    @patch("llm_interface.gemini.Path")
-    @patch("llm_interface.gemini.types.Part")
-    def test_translate_messages_for_gemini(self, mock_part, mock_path):
-        # Mock image handling
-        mock_image_path_instance = MagicMock()
-        mock_image_path_instance.read_bytes.return_value = b"imagedata"
-        mock_path.return_value = mock_image_path_instance
-        mock_part.from_bytes.return_value = "mock_image_part"
 
-        ollama_messages = [
-            {"role": "system", "content": "You are a helpful assistant."},
-            {"role": "user", "content": "Hello"},
-            {"role": "assistant", "content": "Hi there!"},
+# Tool calls
+
+
+def test_parallel_calls_are_replayed_verbatim(gemini):
+    model_parts = [
+        {"text": "Let me think", "thought": True},
+        text("Checking."),
+        call("get_weather", {"location": "SF", "unit": None}, "id-1", "-_8="),
+        call("get_weather", {"location": "NY"}, "id-2"),
+        {"text": "", "thoughtSignature": "AAAA"},
+    ]
+    gemini.answer(*model_parts)
+    response = gemini.chat(tools=[WEATHER_TOOL])
+    message = response["message"]
+    assert response["done"] is False
+    assert message["content"] == "Checking."
+    assert message["tool_calls"] == [
+        {
+            "id": "id-1",
+            "name": "get_weather",
+            "arguments": '{"location": "SF", "unit": null}',
+        },
+        {"id": "id-2", "name": "get_weather", "arguments": '{"location": "NY"}'},
+    ]
+
+    # the state survives JSON, and the results may come in any order
+    messages = [
+        USER,
+        {"role": "assistant", **json.loads(json.dumps(message))},
+        {"role": "tool", "tool_call_id": "id-2", "content": "rain", "is_error": True},
+        {"role": "tool", "tool_call_id": "id-1", "content": '{"temp": 1.10}'},
+        USER,
+    ]
+    before = copy.deepcopy(messages)
+    gemini.answer(text("Done"))
+    gemini.chat(messages, tools=[WEATHER_TOOL])
+    assert gemini.body()["contents"] == [
+        USER_CONTENT,
+        {"role": "model", "parts": model_parts},
+        {
+            "role": "user",
+            "parts": [
+                result("get_weather", {"output": '{"temp": 1.10}'}, "id-1"),
+                result("get_weather", {"error": "rain"}, "id-2"),
+            ],
+        },
+        USER_CONTENT,
+    ]
+    assert messages == before
+
+
+def test_replay_of_unsigned_calls_and_empty_parts(gemini):
+    gemini.answer({}, call("a", id="1"), call("b", id="2"))
+    message = gemini.chat(tools=[WEATHER_TOOL])["message"]
+    gemini.answer(text("Done"))
+    gemini.chat([USER, {"role": "assistant", **message}])
+    assert gemini.body()["contents"][1]["parts"] == [
+        call("a", id="1", signature="skip_thought_signature_validator"),
+        call("b", id="2"),
+    ]
+
+
+def test_generated_ids_are_not_sent(gemini):
+    gemini.answer(call("a", signature="AAAA"), call("b"))
+    message = gemini.chat(tools=[WEATHER_TOOL])["message"]
+    ids = [tool_call["id"] for tool_call in message["tool_calls"]]
+    assert len(set(ids)) == 2 and all(ids)
+
+    gemini.answer(text("Done"))
+    gemini.chat(
+        [
+            USER,
+            {"role": "assistant", **message},
+            {"role": "tool", "tool_call_id": ids[1], "content": "B"},
+            {"role": "tool", "tool_call_id": ids[0], "content": "A"},
+        ]
+    )
+    assert gemini.body()["contents"][1:] == [
+        {"role": "model", "parts": [call("a", signature="AAAA"), call("b")]},
+        {
+            "role": "user",
+            "parts": [result("a", {"output": "A"}), result("b", {"output": "B"})],
+        },
+    ]
+
+
+def test_calls_from_elsewhere_skip_the_signature_check(gemini):
+    gemini.answer(text("Done"))
+    gemini.chat(
+        [
+            USER,
+            {
+                "role": "assistant",
+                "content": "Checking.",
+                "tool_calls": [
+                    {"id": "1", "function": {"name": "a", "arguments": '{"x": 1}'}},
+                    {"id": "2", "function": {"name": "b", "arguments": "{broken"}},
+                ],
+                PROVIDER_ITEMS: tag_provider_items("anthropic", [{"type": "thinking"}]),
+            },
+            {"role": "tool", "tool_call_id": "1", "content": "A"},
+            {"role": "tool", "tool_call_id": "2", "content": None},
             {
                 "role": "assistant",
                 "tool_calls": [
-                    {
-                        "function": {
-                            "name": "search",
-                            "arguments": '{"query": "weather"}',
-                        }
-                    }
+                    {"function": {"name": "c", "arguments": {}}},
+                    {"function": {"name": "d", "arguments": {}}},
                 ],
             },
-            {
-                "role": "tool",
-                "name": "search",
-                "content": '{"result": "sunny"}',
-            },
-            {
-                "role": "user",
-                "content": "What's in this image?",
-                "images": ["image.jpg"],
-            },
+            {"role": "tool", "name": "c", "content": 3},
+            {"role": "tool", "content": "D"},
         ]
-
-        expected_gemini_messages = [
-            {"role": "user", "parts": [{"text": "Hello"}]},
-            {"role": "model", "parts": [{"text": "Hi there!"}]},
-            {
-                "role": "model",
-                "parts": [
-                    {
-                        "functionCall": {
-                            "name": "search",
-                            "args": {"query": "weather"},
-                        }
-                    }
-                ],
-            },
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "functionResponse": {
-                            "name": "search",
-                            "response": {
-                                "name": "search",
-                                "content": {"result": "sunny"},
-                            },
-                        }
-                    }
-                ],
-            },
-            {
-                "role": "user",
-                "parts": [{"text": "What's in this image?"}, "mock_image_part"],
-            },
-        ]
-
-        translated_messages = translate_messages_for_gemini(ollama_messages)
-        self.assertEqual(translated_messages, expected_gemini_messages)
-        mock_part.from_bytes.assert_called_once_with(
-            data=b"imagedata", mime_type="image/jpeg"
-        )
-
-    @patch("llm_interface.gemini.datetime")
-    def test_convert_gemini_models_to_ollama_response(self, mock_datetime):
-        mock_now = datetime(2025, 4, 19, 12, 0, 0, tzinfo=timezone.utc)
-        mock_datetime.now.return_value = mock_now
-
-        gemini_models = [
-            MockGenaiModel(name="models/gemini-1.5-flash"),
-            MockGenaiModel(name="models/gemini-pro"),
-        ]
-        response = convert_gemini_models_to_ollama_response(gemini_models)
-
-        self.assertEqual(len(response.models), 2)
-        self.assertEqual(response.models[0].model, "models/gemini-1.5-flash")
-        self.assertEqual(response.models[0].modified_at, mock_now)
-        self.assertEqual(response.models[0].details.family, "gemini")
-        self.assertEqual(response.models[1].model, "models/gemini-pro")
-
-
-class TestGeminiWrapper(unittest.TestCase):
-    def setUp(self):
-        self.api_key = "test_api_key"
-        self.mock_genai_client = MagicMock()
-        # Mock the client factory used by GeminiWrapper
-        with patch(
-            "llm_interface.gemini.genai.Client", return_value=self.mock_genai_client
-        ):
-            self.gemini_wrapper = GeminiWrapper(api_key=self.api_key)
-
-    @patch("llm_interface.gemini.genai.Client")
-    @patch("llm_interface.gemini.types.HttpOptions")
-    def test_timeout_conversion_seconds_to_milliseconds(
-        self, mock_http_options, mock_genai_client
-    ):
-        """Test that timeout is correctly converted from seconds to milliseconds."""
-        mock_http_options_instance = MagicMock()
-        mock_http_options.return_value = mock_http_options_instance
-        mock_client_instance = MagicMock()
-        mock_genai_client.return_value = mock_client_instance
-
-        # Test with default timeout (600.0 seconds)
-        GeminiWrapper(api_key="test_key")
-
-        # Verify HttpOptions was called with timeout in milliseconds
-        mock_http_options.assert_called_once_with(timeout=600000)  # 600.0 * 1000
-
-        # Verify genai.Client was called with the HttpOptions
-        mock_genai_client.assert_called_once_with(
-            api_key="test_key", http_options=mock_http_options_instance
-        )
-
-        # Reset mocks for second test
-        mock_http_options.reset_mock()
-        mock_genai_client.reset_mock()
-
-        # Test with custom timeout (30.5 seconds)
-        GeminiWrapper(api_key="test_key", timeout=30.5)
-
-        # Verify HttpOptions was called with timeout in milliseconds
-        mock_http_options.assert_called_with(timeout=30500)  # 30.5 * 1000
-
-        # Verify genai.Client was called with the HttpOptions
-        mock_genai_client.assert_called_with(
-            api_key="test_key", http_options=mock_http_options.return_value
-        )
-
-    def test_http_options_timeout_type_assumption(self):
-        """
-        Test that validates our assumption about HttpOptions timeout parameter type.
-
-        This test checks if HttpOptions expects timeout in milliseconds (int) or seconds (float).
-        If the Gemini API changes to expect seconds instead of milliseconds, this test will
-        help us detect that change and update our conversion logic accordingly.
-        """
-        from google.genai import types
-
-        # Get the HttpOptions model fields (it's a Pydantic model)
-        model_fields = types.HttpOptions.model_fields
-        timeout_field = model_fields.get("timeout")
-
-        # Verify that timeout field exists
-        self.assertIsNotNone(timeout_field, "HttpOptions should have a timeout field")
-
-        # Check the type annotation
-        timeout_annotation = timeout_field.annotation
-
-        # Current expectation: timeout should be Optional[int] (milliseconds)
-        # If this changes to Optional[float], it likely means they switched to seconds
-
-        # Extract the actual types from the annotation
-        if hasattr(timeout_annotation, "__args__"):
-            # Handle Union/Optional types (e.g., Optional[int] = Union[int, None])
-            actual_types = list(timeout_annotation.__args__)
-        else:
-            # Handle simple types
-            actual_types = [timeout_annotation]
-
-        # Check if our current assumption (int for milliseconds) is still valid
-        has_int = int in actual_types
-        has_float = float in actual_types
-        has_none = type(None) in actual_types
-
-        # Verify it's Optional (has None type)
-        self.assertTrue(
-            has_none, f"Expected timeout to be Optional, but got: {timeout_annotation}"
-        )
-
-        if has_float and not has_int:
-            self.fail(
-                "HttpOptions timeout field now expects float (likely seconds). "
-                "Update GeminiWrapper to not multiply by 1000. "
-                f"Current annotation: {timeout_annotation}"
-            )
-        elif has_int and not has_float:
-            # This is our current expectation - timeout in milliseconds as int
-            pass
-        else:
-            self.fail(
-                f"Unexpected timeout field type annotation: {timeout_annotation}. "
-                "Please review the HttpOptions API documentation and update the test."
-            )
-
-        # Test that float values are rejected (confirming it expects int milliseconds)
-        with self.assertRaises((TypeError, ValueError)):
-            types.HttpOptions(timeout=30.5)  # Should fail if it expects int
-
-    @patch("llm_interface.gemini.genai.Client")
-    def test_dynamic_timeout_detection(self, mock_genai_client):
-        """Test that the dynamic timeout detection logic works correctly."""
-        # Mock the client to avoid actual API calls
-        mock_client_instance = MagicMock()
-        mock_genai_client.return_value = mock_client_instance
-
-        # Create a wrapper instance to test the dynamic detection
-        wrapper = GeminiWrapper(api_key="test_key")
-
-        # Test the _get_appropriate_timeout_value method directly
-        # With current API (expects int milliseconds), 30 seconds should become 30000 ms
-        result = wrapper._get_appropriate_timeout_value(30.0)
-
-        # The result should be an integer (milliseconds) with current API
-        self.assertIsInstance(
-            result, int, "Expected integer result for current API (milliseconds)"
-        )
-        self.assertEqual(
-            result, 30000, "30 seconds should convert to 30000 milliseconds"
-        )
-
-        # Test with fractional seconds
-        result_fractional = wrapper._get_appropriate_timeout_value(30.5)
-        self.assertIsInstance(
-            result_fractional, int, "Expected integer result for fractional seconds"
-        )
-        self.assertEqual(
-            result_fractional,
-            30500,
-            "30.5 seconds should convert to 30500 milliseconds",
-        )
-
-        # Test edge cases
-        result_zero = wrapper._get_appropriate_timeout_value(0.0)
-        self.assertEqual(result_zero, 0, "0 seconds should convert to 0 milliseconds")
-
-        result_large = wrapper._get_appropriate_timeout_value(600.0)
-        self.assertEqual(
-            result_large, 600000, "600 seconds should convert to 600000 milliseconds"
-        )
-
-    @patch("llm_interface.gemini.convert_gemini_models_to_ollama_response")
-    def test_list(self, mock_convert):
-        mock_models_list = [MockGenaiModel(name="model1")]
-        self.mock_genai_client.models.list.return_value = mock_models_list
-        mock_convert.return_value = "converted_list"
-
-        result = self.gemini_wrapper.list()
-
-        self.mock_genai_client.models.list.assert_called_once()
-        mock_convert.assert_called_once_with(mock_models_list)
-        self.assertEqual(result, "converted_list")
-
-    @patch("llm_interface.gemini.translate_messages_for_gemini")
-    @patch("llm_interface.gemini.translate_tools_for_gemini")
-    def test_chat_basic(self, mock_translate_tools, mock_translate_messages):
-        mock_translate_messages.return_value = [
-            {"role": "user", "parts": [{"text": "Hello"}]}
-        ]
-        mock_response = MockGenaiResponse(
-            text="Hi there!",
-            usage_metadata=MockGenaiUsageMetadata(
-                prompt_token_count=10, candidates_token_count=5, total_token_count=15
-            ),
-            candidates=[
-                MockGenaiCandidate(
-                    content=MockGenaiContent(parts=[MockGenaiPart(text="Hi there!")])
-                )
+    )
+    skip = "skip_thought_signature_validator"
+    assert gemini.body()["contents"][1:] == [
+        {
+            "role": "model",
+            "parts": [
+                text("Checking."),
+                call("a", {"x": 1}, "1", signature=skip),
+                call("b", {"arguments": "{broken"}, "2"),
             ],
-        )
-        self.mock_genai_client.models.generate_content.return_value = mock_response
-
-        messages = [{"role": "user", "content": "Hello"}]
-        response = self.gemini_wrapper.chat(messages=messages, model="gemini-pro")
-
-        mock_translate_messages.assert_called_once_with(messages)
-        self.mock_genai_client.models.generate_content.assert_called_once()
-        call_args = self.mock_genai_client.models.generate_content.call_args[1]
-        self.assertEqual(call_args["model"], "gemini-pro")
-        self.assertEqual(
-            call_args["contents"], [{"role": "user", "parts": [{"text": "Hello"}]}]
-        )
-        self.assertNotIn("tools", call_args["config"])
-
-        self.assertEqual(response["message"]["content"], "Hi there!")
-        self.assertEqual(response["usage"]["prompt_tokens"], 10)
-        self.assertEqual(response["usage"]["completion_tokens"], 5)
-        self.assertEqual(response["usage"]["total_tokens"], 15)
-        mock_translate_tools.assert_not_called()
-
-    @patch("llm_interface.gemini.translate_messages_for_gemini")
-    @patch("llm_interface.gemini.translate_tools_for_gemini")
-    def test_chat_with_tools(self, mock_translate_tools, mock_translate_messages):
-        mock_translate_messages.return_value = [
-            {"role": "user", "parts": [{"text": "What's the weather?"}]}
-        ]
-        mock_translate_tools.return_value = [
-            {"function_declarations": [...]}
-        ]  # Simplified
-        mock_function_call = MockGenaiFunctionCall(
-            name="get_weather", args={"location": "SF"}
-        )
-        mock_response = MockGenaiResponse(
-            candidates=[
-                MockGenaiCandidate(
-                    content=MockGenaiContent(
-                        parts=[MockGenaiPart(function_call=mock_function_call)]
-                    )
-                )
+        },
+        {
+            "role": "user",
+            "parts": [
+                result("a", {"output": "A"}, "1"),
+                result("b", {"output": ""}, "2"),
             ],
-            usage_metadata=MockGenaiUsageMetadata(
-                prompt_token_count=20, candidates_token_count=10, total_token_count=30
-            ),
-        )
-        self.mock_genai_client.models.generate_content.return_value = mock_response
-
-        messages = [{"role": "user", "content": "What's the weather?"}]
-        # Simplified tool definition for the test
-        tools = [{"function": {"name": "get_weather", "description": "Get weather"}}]
-        response = self.gemini_wrapper.chat(
-            messages=messages, tools=tools, model="gemini-flash"
-        )
-
-        mock_translate_messages.assert_called_once_with(messages)
-        mock_translate_tools.assert_called_once_with(tools)
-        self.mock_genai_client.models.generate_content.assert_called_once()
-        call_args = self.mock_genai_client.models.generate_content.call_args[1]
-        self.assertEqual(call_args["model"], "gemini-flash")
-        self.assertEqual(
-            call_args["contents"],
-            [{"role": "user", "parts": [{"text": "What's the weather?"}]}],
-        )
-        self.assertIn("tools", call_args["config"])
-        self.assertEqual(
-            call_args["config"]["tools"], [{"function_declarations": [...]}]
-        )
-        self.assertEqual(
-            call_args["config"]["tool_config"]["function_calling_config"]["mode"],
-            "AUTO",
-        )
-
-        self.assertEqual(response["message"]["content"], "")
-        self.assertIn("tool_calls", response["message"])
-        tool_call = response["message"]["tool_calls"][0]
-        self.assertEqual(tool_call["name"], "get_weather")
-        self.assertEqual(
-            tool_call["arguments"], '{"location": "SF"}'
-        )  # Note: Gemini returns dict, we dump to str
-        self.assertEqual(response["usage"]["total_tokens"], 30)
-
-    @patch("llm_interface.gemini.translate_messages_for_gemini")
-    def test_chat_with_tool_response(self, mock_translate_messages):
-        # Simulate messages including a user request, assistant tool call, and user tool response
-        mock_translated_messages = [
-            {"role": "user", "parts": [{"text": "What's the weather?"}]},
-            {
-                "role": "model",
-                "parts": [
-                    {
-                        "functionCall": {
-                            "name": "get_weather",
-                            "args": {"location": "SF"},
-                        }
-                    }
-                ],
-            },
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "functionResponse": {
-                            "name": "get_weather",
-                            "response": {
-                                "name": "get_weather",
-                                "content": {"temp": "75F"},
-                            },
-                        }
-                    }
-                ],
-            },
-        ]
-        mock_translate_messages.return_value = mock_translated_messages
-
-        mock_response = MockGenaiResponse(
-            text="The weather in SF is 75F.",
-            usage_metadata=MockGenaiUsageMetadata(
-                prompt_token_count=50, candidates_token_count=8, total_token_count=58
-            ),
-            candidates=[
-                MockGenaiCandidate(
-                    content=MockGenaiContent(
-                        parts=[MockGenaiPart(text="The weather in SF is 75F.")]
-                    )
-                )
-            ],
-        )
-        self.mock_genai_client.models.generate_content.return_value = mock_response
-
-        messages = [
-            {"role": "user", "content": "What's the weather?"},
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "function": {
-                            "name": "get_weather",
-                            "arguments": '{"location": "SF"}',
-                        }
-                    }
-                ],
-            },
-            {"role": "tool", "name": "get_weather", "content": '{"temp": "75F"}'},
-        ]
-        response = self.gemini_wrapper.chat(messages=messages, model="gemini-pro")
-
-        mock_translate_messages.assert_called_once_with(messages)
-        self.mock_genai_client.models.generate_content.assert_called_once()
-        call_args = self.mock_genai_client.models.generate_content.call_args[1]
-        self.assertEqual(call_args["contents"], mock_translated_messages)
-
-        self.assertEqual(response["message"]["content"], "The weather in SF is 75F.")
-        self.assertEqual(response["usage"]["total_tokens"], 58)
-
-    @patch("llm_interface.gemini.translate_messages_for_gemini")
-    def test_chat_with_system_message(self, mock_translate_messages):
-        # System message is handled by prepending to contents in the wrapper
-        messages = [
-            {"role": "system", "content": "Be concise."},
-            {"role": "user", "content": "Hello"},
-        ]
-        # Mock translation *without* system message, as wrapper handles it
-        mock_translate_messages.return_value = [
-            {"role": "user", "parts": [{"text": "Hello"}]}
-        ]
-
-        # Add usage_metadata to the mock response
-        mock_response = MockGenaiResponse(
-            text="Hi.",
-            usage_metadata=MockGenaiUsageMetadata(
-                prompt_token_count=5, candidates_token_count=2, total_token_count=7
-            ),
-            candidates=[
-                MockGenaiCandidate(
-                    content=MockGenaiContent(parts=[MockGenaiPart(text="Hi.")])
-                )
-            ],  # Add candidates for consistency
-        )
-        self.mock_genai_client.models.generate_content.return_value = mock_response
-
-        response = self.gemini_wrapper.chat(
-            messages=messages
-        )  # Store response to check usage
-
-        mock_translate_messages.assert_called_once_with(messages)
-        call_args = self.mock_genai_client.models.generate_content.call_args[1]
-        # Verify system message was added correctly
-        expected_contents = [
-            {"role": "user", "parts": [{"text": "System: Be concise."}]},
-            {"role": "user", "parts": [{"text": "Hello"}]},
-        ]
-        self.assertEqual(call_args["contents"], expected_contents)
-
-        # Verify usage data is present in the response
-        self.assertIn("usage", response)
-        self.assertEqual(response["usage"]["prompt_tokens"], 5)
-        self.assertEqual(response["usage"]["completion_tokens"], 2)
-        self.assertEqual(response["usage"]["total_tokens"], 7)
-        self.assertEqual(response["message"]["content"], "Hi.")
-
-    class MySchema(BaseModel):
-        name: str
-        age: int
-
-    @patch("llm_interface.gemini.translate_messages_for_gemini")
-    def test_chat_structured_output(self, mock_translate_messages):
-        mock_translate_messages.return_value = [
-            {"role": "user", "parts": [{"text": "Extract info"}]}
-        ]
-        # Gemini returns the structured data directly in the text field when schema is used
-        # Use triple quotes for multiline JSON string
-        mock_json_string = """{
- "name": "Bob",
- "age": 30
-}"""
-        mock_response = MockGenaiResponse(
-            text=mock_json_string,  # Gemini returns JSON string
-            usage_metadata=MockGenaiUsageMetadata(10, 5, 15),
-            candidates=[
-                MockGenaiCandidate(
-                    content=MockGenaiContent(
-                        parts=[MockGenaiPart(text=mock_json_string)]
-                    )
-                )
-            ],
-        )
-        self.mock_genai_client.models.generate_content.return_value = mock_response
-
-        messages = [{"role": "user", "content": "Extract info"}]
-        response = self.gemini_wrapper.chat(
-            messages=messages, response_schema=self.MySchema
-        )
-
-        call_args = self.mock_genai_client.models.generate_content.call_args[1]
-        self.assertEqual(call_args["config"]["response_mime_type"], "application/json")
-        self.assertEqual(call_args["config"]["response_schema"], self.MySchema)
-
-        # The wrapper returns the raw text, expecting the caller (LLMInterface) to parse
-        self.assertEqual(response["message"]["content"], mock_json_string)
-
-    def test_chat_error_handling(self):
-        self.mock_genai_client.models.generate_content.side_effect = Exception(
-            "Generic API error"
-        )
-
-        messages = [{"role": "user", "content": "Hello"}]
-        with self.assertRaises(Exception) as cm:
-            self.gemini_wrapper.chat(messages=messages)
-        self.assertEqual(str(cm.exception), "Generic API error")
+        },
+        {"role": "model", "parts": [call("c", signature=skip), call("d")]},
+        {
+            "role": "user",
+            "parts": [result("c", {"output": "3"}), result("d", {"output": "D"})],
+        },
+    ]
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_tool_loop_over_several_rounds(gemini, tmp_path):
+    @tool(name="secret")
+    def secret(name: str) -> str:
+        """Return the secret of a person."""
+        if name == "eve":
+            raise RuntimeError("no such person")
+        return "forty-one"
+
+    first = [
+        call("secret", {"name": "bob"}, "1", "AAAA"),
+        call("secret", {"name": "eve"}, "2"),
+    ]
+    second = [call("secret", {"name": "bob"}, "3", "BBBB")]
+    gemini.answer(*first).answer(*second).answer(text('{"name": "Bob", "age": 41}'))
+    llm = gemini.interface(tmp_path, max_tool_rounds=2)
+    person = llm.generate_pydantic("Who?", Person, system="Be nice.", tools=[secret])
+
+    assert person == Person(name="Bob", age=41)
+    contents = gemini.body()["contents"]
+    assert contents[1] == {"role": "model", "parts": first}
+    assert contents[2]["parts"] == [
+        result("secret", {"output": "forty-one"}, "1"),
+        result(
+            "secret", {"error": "Error: Tool execution failed: no such person"}, "2"
+        ),
+    ]
+    assert contents[3] == {"role": "model", "parts": second}
+    assert contents[4]["parts"] == [result("secret", {"output": "forty-one"}, "3")]
+    assert "limit" in contents[5]["parts"][0]["text"]
+    assert ["toolConfig" in gemini.body(i) for i in range(3)] == [False, False, True]
+    assert gemini.body()["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
+
+
+# Bad answers
+
+
+@pytest.mark.parametrize(
+    "reason,error_type",
+    [
+        ("MAX_TOKENS", errors.LENGTH),
+        ("CONTINUATION", errors.LENGTH),
+        ("SAFETY", errors.CONTENT_FILTER),
+        ("RECITATION", errors.CONTENT_FILTER),
+        ("PROHIBITED_CONTENT", errors.CONTENT_FILTER),
+        ("MODEL_ARMOR", errors.CONTENT_FILTER),
+        ("MALFORMED_FUNCTION_CALL", errors.PROVIDER_SPECIFIC),
+        ("UNEXPECTED_TOOL_CALL", errors.PROVIDER_SPECIFIC),
+        ("OTHER", errors.PROVIDER_SPECIFIC),
+        ("MISSING_THOUGHT_SIGNATURE", errors.REQUEST),
+        ("PUP_LIMITED_DISABLED", errors.REQUEST),
+    ],
+)
+def test_finish_reasons(gemini, reason, error_type):
+    gemini.answer(
+        text("part of"),
+        call("f"),
+        finish_reason=reason,
+        usage={"promptTokenCount": 3, "thoughtsTokenCount": 4},
+    )
+    response = gemini.chat()
+    assert response["error_type"] == error_type
+    assert reason in response["error"]
+    assert response["usage"]["completion_tokens"] == 4
+    assert "message" not in response
+
+
+@pytest.mark.parametrize(
+    "body,error_type",
+    [
+        ({}, errors.PROVIDER_SPECIFIC),
+        ({"candidates": []}, errors.PROVIDER_SPECIFIC),
+        ({"candidates": [{"finishReason": "STOP"}]}, errors.PROVIDER_SPECIFIC),
+        ({"candidates": [{"finishReason": "MAX_TOKENS"}]}, errors.LENGTH),
+        (
+            {"candidates": [{"content": {"role": "model"}, "finishReason": "STOP"}]},
+            errors.PROVIDER_SPECIFIC,
+        ),
+        (
+            {"candidates": [{"content": {"parts": [{"text": "x", "thought": True}]}}]},
+            errors.PROVIDER_SPECIFIC,
+        ),
+        (
+            {"candidates": [{"content": {"parts": [{"text": " \n"}]}}]},
+            errors.PROVIDER_SPECIFIC,
+        ),
+        ({"promptFeedback": {"blockReason": "SAFETY"}}, errors.CONTENT_FILTER),
+    ],
+)
+def test_no_answer(gemini, body, error_type):
+    response = gemini.reply(body).chat()
+    assert response["error_type"] == error_type
+    assert response["content"] is None and response["done"] is False
+    assert set(response["usage"].values()) == {0}
+
+
+# Failures
+
+
+def api_error(code, status, details=(), message="went wrong"):
+    return {
+        "error": {
+            "code": code,
+            "message": message,
+            "status": status,
+            "details": list(details),
+        }
+    }
+
+
+def test_billing_error_is_not_a_rate_limit(gemini):
+    response = gemini.reply(api_error(402, "RESOURCE_EXHAUSTED"), status=402).chat()
+    assert response["error_type"] == errors.REQUEST
+    assert "retry_after" not in response
+
+
+def test_rate_limit_carries_the_retry_delay(gemini):
+    details = [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": []},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "34.07s"},
+    ]
+    gemini.reply(api_error(429, "RESOURCE_EXHAUSTED", details), status=429)
+    assert gemini.chat()["retry_after"] == 34.07
+
+
+@pytest.mark.parametrize("status", [200, 502])
+def test_a_page_instead_of_json_is_a_server_error(gemini, status):
+    response = gemini.reply("<html>Bad gateway</html>", status=status).chat()
+    assert response["error_type"] == errors.SERVER
+
+
+@pytest.mark.parametrize("library", [httpx, httpx2])
+def test_transport_errors(gemini, library):
+    gemini.replies = [
+        library.ReadTimeout("slow"),
+        library.ConnectError("refused"),
+        library.RemoteProtocolError("disconnected"),
+    ]
+    types = [gemini.chat()["error_type"] for _ in range(3)]
+    assert types == [errors.TIMEOUT, errors.CONNECTION, errors.CONNECTION]
+
+
+def test_programming_errors_are_not_hidden(gemini):
+    with pytest.raises(FileNotFoundError):
+        gemini.chat([{**USER, "images": ["/does/not/exist.png"]}])
